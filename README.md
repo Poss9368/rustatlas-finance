@@ -128,6 +128,7 @@ For more examples, see the [examples](examples) folder.
 | `swappricing` | Vanilla IRS (fixed vs. floating): NPV and par rate, with and without spread |
 | `fxforward` | Vanilla FX Forward and Non-Deliverable Forward (NDF) pricing |
 | `rolloversimulation` | ALM rollover engine: constant portfolio, growth mode, and parallel NPV by date |
+| `randomnumbers` | Pseudo-random vs Sobol quasi-random: uniformity, convergence, and ASCII 2D visualisation |
 
 ```bash
 cargo run --example fixedratepricing
@@ -135,6 +136,7 @@ cargo run --example floatingratepricing
 cargo run --example swappricing
 cargo run --example fxforward
 cargo run --example rolloversimulation
+cargo run --example randomnumbers
 ```
 
 ## Features
@@ -155,7 +157,10 @@ cargo run --example rolloversimulation
 | Bootstrapping engine (multi-curve, multi-instrument) | ✅ |
 | Fixing period adjustments | ✅ |
 | Advance `MarketStore` to T+1 | ✅ |
-| Curves with parametric models (Nelson-Siegel-Svensson, Vasicek, …) | 🔜 Planned |
+| Nelson-Siegel parametric term structure | ✅ |
+| Nelson-Siegel-Svensson parametric term structure | ✅ |
+| Curve fitting (NS / Svensson calibration via Gauss-Newton) | ✅ |
+| Short-rate models (Vasicek, Hull-White, CIR, …) | 🔜 Planned |
 
 ### Cashflows & Coupons
 
@@ -240,6 +245,9 @@ cargo run --example rolloversimulation
 | Newton-Raphson solver | ✅ |
 | Gauss-Newton solver | ✅ |
 | Forward-mode AD (`ADReal` + `Tape`) | ✅ |
+| Pseudo-random number generation (`PseudoRandomRng`, seed-reproducible) | ✅ |
+| Quasi-random / low-discrepancy sequences (`SobolRng`, up to 98 dimensions) | ✅ |
+| Gaussian adapter (uniform → N(0,1) via inverse CDF) | ✅ |
 | Compile-time automatic differentiation | 🔜 Planned (tracking [rust-lang#124509](https://github.com/rust-lang/rust/issues/124509)) |
 
 ### Time Utilities
@@ -309,6 +317,8 @@ cargo run --release --example fixedratepricing
 | `nalgebra` | Linear algebra (solvers) |
 | `bumpalo` | Arena allocator (AD tape) |
 | `colored` | Terminal output formatting |
+| `rand` | Pseudo-random number generation |
+| `rand_distr` | Statistical distributions (Normal, etc.) |
 
 ## Contributing
 
@@ -329,13 +339,17 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for more details.
 ## Roadmap
 
 ### Near-term (v1.x)
-- [ ] Parametric yield curve models (Nelson-Siegel-Svensson, Vasicek)
+- [x] Parametric yield curve models (Nelson-Siegel, Svensson)
+- [x] Curve fitting / calibration (NS, Svensson via Gauss-Newton)
+- [x] Pseudo-random and quasi-random (Sobol) number generation
+- [ ] Short-rate models (Vasicek, Hull-White, CIR)
 - [ ] Option pricing (Black-Scholes, Binomial)
 - [ ] Enhanced benchmarking suite
 - [ ] WebAssembly (WASM) build
 
 ### Medium-term (v2.x)
-- [ ] Monte Carlo simulation engine
+- [ ] Monte Carlo simulation engine (leveraging Sobol quasi-random)
+- [ ] Short-rate models (Hull-White, CIR, extended Vasicek)
 - [ ] Local volatility & stochastic vol models
 - [ ] Multi-threaded curve bootstrapping
 - [ ] REST API service wrapper
