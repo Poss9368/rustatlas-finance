@@ -19,20 +19,31 @@ use crate::{
 use super::traits::{AdvanceTermStructureInTime, YieldTermStructureTrait};
 
 /// # DiscountTermStructure
-/// It is a yield term structure that is based on discount factors.
+/// A yield term structure built directly from a grid of `(date, discount_factor)` pairs.
 ///
-/// ## Parameters
-/// * `dates` - The dates of the discount factors
-/// * `discount_factors` - The discount factors
-/// * `day_counter` - The day counter of the discount factors
-/// * `interpolator` - The interpolator to use
-/// * `enable_extrapolation` - Enable extrapolation
+/// ## Construction
+/// - `new`: takes absolute `dates`; `dates[0]` is taken as the `reference_date` and its
+///   discount factor **must** be `1.0`. Dates are sorted automatically.
+/// - `new_from_tenors`: takes a `reference_date` + `Vec<Period>` and converts them to
+///   absolute dates before deleging to `new`. Convenient when the grid is defined
+///   in tenor space (e.g. 1M, 3M, 6M, 1Y, …).
 ///
-/// ## Forward Rate
-/// The forward rate is calculated a the Forward Rate between two dates (FRA)
+/// ## Discount factor and forward rate
+/// - `discount_factor(T)` interpolates `P(t0, T)` from the grid, then divides by `df_t0`
+///   to obtain `P(reference_date, T)`. This allows advancing in time without rebuilding
+///   the grid.
+/// - `discount_factor_between_dates(t1, t2)` = `P(t1, t2)` = `P(ref, t2) / P(ref, t1)`.
+/// - `forward_rate` is derived from `discount_factor_between_dates`.
+///
+/// ## Advancing in time (`AdvanceTermStructureInTime`)
+/// Advancing **never mutates** the original grid. Instead it creates a new
+/// `DiscountTermStructure` that shares the same pillar data but carries two extra fields:
+/// - `init_reference_date` — the original `t0` of the grid (never changes across advances).
+/// - `df_t0` — `P(init_reference_date, new_reference_date)`, computed directly from the
+///   original grid so that **chained advances do not accumulate interpolation error**:
+///   `t0 → t1 → t2` produces the same result as a single `t0 → t2` advance.
 ///
 /// ## Example
-///
 /// ```
 /// use rustatlas::prelude::*;
 ///
@@ -43,36 +54,32 @@ use super::traits::{AdvanceTermStructureInTime, YieldTermStructureTrait};
 ///     Date::new(2020, 10, 1),
 ///     Date::new(2021, 1, 1),
 /// ];
-///
 /// let discount_factors = vec![1.0, 0.99, 0.98, 0.97, 0.96];
 /// let day_counter = DayCounter::Actual360;
 ///
-/// let discount_term_structure = DiscountTermStructure::new(
-///    dates.clone(),
-///    discount_factors.clone(),
-///    day_counter,
-///    Interpolator::Linear,
-///    true).unwrap();
+/// let ts = DiscountTermStructure::new(
+///     dates.clone(),
+///     discount_factors.clone(),
+///     day_counter,
+///     Interpolator::Linear,
+///     true,
+/// ).unwrap();
 ///
-/// assert_eq!(
-///     discount_term_structure.dates().clone(),
-///     dates
-/// );
-/// assert_eq!(
-///     discount_term_structure.discount_factors().clone(),
-///     discount_factors
-/// );
-///  ```
+/// assert_eq!(ts.dates().clone(), dates);
+/// assert_eq!(ts.discount_factors().clone(), discount_factors);
+/// ```
 
 #[derive(Clone)]
 pub struct DiscountTermStructure {
     reference_date: Date,
-    dates: Vec<Date>,
-    year_fractions: Vec<f64>,
-    discount_factors: Vec<f64>,
+    dates: Arc<[Date]>,
+    year_fractions: Arc<[f64]>,
+    discount_factors: Arc<[f64]>,
     interpolator: Interpolator,
     day_counter: DayCounter,
     enable_extrapolation: bool,
+    df_t0: f64,
+    init_reference_date: Date,
 }
 
 impl DiscountTermStructure {
@@ -112,21 +119,41 @@ impl DiscountTermStructure {
 
         Ok(DiscountTermStructure {
             reference_date,
-            dates,
-            year_fractions,
-            discount_factors,
+            dates: dates.into(),
+            year_fractions: year_fractions.into(),
+            discount_factors: discount_factors.into(),
             interpolator,
             day_counter,
             enable_extrapolation,
+            df_t0: 1.0,
+            init_reference_date: reference_date,
         })
     }
 
-    pub fn dates(&self) -> &Vec<Date> {
-        return &self.dates;
+    pub fn new_from_tenors(
+        reference_date: Date,
+        tenors: Vec<Period>,
+        discount_factors: Vec<f64>,
+        day_counter: DayCounter,
+        interpolator: Interpolator,
+        enable_extrapolation: bool,
+    ) -> Result<DiscountTermStructure> {
+        let dates = tenors.iter().map(|t| reference_date + *t).collect();
+        Self::new(
+            dates,
+            discount_factors,
+            day_counter,
+            interpolator,
+            enable_extrapolation,
+        )
     }
 
-    pub fn discount_factors(&self) -> &Vec<f64> {
-        return &self.discount_factors;
+    pub fn dates(&self) -> &[Date] {
+        &self.dates
+    }
+
+    pub fn discount_factors(&self) -> &[f64] {
+        &self.discount_factors
     }
 
     pub fn day_counter(&self) -> DayCounter {
@@ -139,6 +166,26 @@ impl DiscountTermStructure {
 
     pub fn interpolator(&self) -> Interpolator {
         return self.interpolator;
+    }
+
+    fn df_t0(&self) -> f64 {
+        self.df_t0
+    }
+
+    fn init_reference_date(&self) -> Date {
+        self.init_reference_date
+    }
+
+    fn raw_df_at(&self, date: Date) -> Result<f64> {
+        let yf = self
+            .day_counter()
+            .year_fraction(self.init_reference_date(), date);
+        self.interpolator.interpolate(
+            yf,
+            &self.year_fractions,
+            &self.discount_factors,
+            self.enable_extrapolation,
+        )
     }
 }
 
@@ -157,24 +204,26 @@ impl YieldProvider for DiscountTermStructure {
                 self.reference_date()
             )));
         }
-        
         if date == self.reference_date() {
             return Ok(1.0);
         }
 
         let year_fraction = self
             .day_counter()
-            .year_fraction(self.reference_date(), date);
+            .year_fraction(self.init_reference_date(), date);
 
-        let discount_factor = self.interpolator.interpolate(
+        let df = self.interpolator.interpolate(
             year_fraction,
             &self.year_fractions,
             &self.discount_factors,
             self.enable_extrapolation,
         )?;
-        return Ok(discount_factor);
+
+        let df_t0 = self.df_t0();
+
+        Ok(df / df_t0)
     }
-    
+
     fn discount_factor_between_dates(&self, start_date: Date, end_date: Date) -> Result<f64> {
         let df_start = self.discount_factor(start_date)?;
         let df_end = self.discount_factor(end_date)?;
@@ -200,32 +249,25 @@ impl YieldProvider for DiscountTermStructure {
 /// # AdvanceTermStructureInTime for DiscountTermStructure
 impl AdvanceTermStructureInTime for DiscountTermStructure {
     fn advance_to_period(&self, period: Period) -> Result<Arc<dyn YieldTermStructureTrait>> {
+        if period.length() < 0 {
+            return Err(AtlasError::InvalidValueErr(format!(
+                "Period length must be non-negative, got {}",
+                period.length()
+            )));
+        }
         let new_reference_date = self.reference_date() + period;
-        let start_df = self.discount_factor(new_reference_date)?;
-
-        let (mut new_dates, mut new_df): (Vec<_>, Vec<_>) = self
-            .dates()
-            .iter()
-            .zip(self.discount_factors().iter())
-            .filter_map(|(date, &df)| {
-                if date > &new_reference_date {
-                    Some((date.clone(), df / start_df))
-                } else {
-                    None
-                }
-            })
-            .unzip();
-
-        new_dates.insert(0, new_reference_date);
-        new_df.insert(0, 1.0);
-
-        Ok(Arc::new(DiscountTermStructure::new(
-            new_dates,
-            new_df,
-            self.day_counter(),
-            self.interpolator(),
-            self.enable_extrapolation(),
-        )?))
+        let raw_df = self.raw_df_at(new_reference_date)?;
+        Ok(Arc::new(DiscountTermStructure {
+            reference_date: new_reference_date,
+            dates: Arc::clone(&self.dates),
+            year_fractions: Arc::clone(&self.year_fractions),
+            discount_factors: Arc::clone(&self.discount_factors),
+            interpolator: self.interpolator,
+            day_counter: self.day_counter,
+            enable_extrapolation: self.enable_extrapolation,
+            df_t0: raw_df,
+            init_reference_date: self.init_reference_date,
+        }))
     }
 
     fn advance_to_date(&self, date: Date) -> Result<Arc<dyn YieldTermStructureTrait>> {
@@ -242,7 +284,7 @@ impl AdvanceTermStructureInTime for DiscountTermStructure {
 
 impl YieldTermStructureTrait for DiscountTermStructure {
     fn pillar_dates(&self) -> Option<Vec<Date>> {
-        Some(self.dates.clone())
+        Some(self.dates.to_vec())
     }
 }
 
@@ -442,6 +484,118 @@ mod tests {
         );
 
         assert!(discount_term_structure.is_err());
+    }
+
+    #[test]
+    fn test_new_from_tenors() -> Result<()> {
+        let reference_date = Date::new(2020, 1, 1);
+        let tenors = vec![
+            Period::new(0, TimeUnit::Days),
+            Period::new(90, TimeUnit::Days),
+            Period::new(180, TimeUnit::Days),
+            Period::new(270, TimeUnit::Days),
+            Period::new(360, TimeUnit::Days),
+        ];
+        let discount_factors = vec![1.0, 0.99, 0.98, 0.97, 0.96];
+
+        let ts = DiscountTermStructure::new_from_tenors(
+            reference_date,
+            tenors,
+            discount_factors.clone(),
+            DayCounter::Actual360,
+            Interpolator::Linear,
+            true,
+        )?;
+
+        assert_eq!(ts.reference_date(), reference_date);
+        assert_eq!(ts.discount_factors(), &discount_factors);
+        assert_eq!(ts.dates()[0], reference_date);
+        Ok(())
+    }
+
+    #[test]
+    fn test_advance_negative_period_fails() {
+        let dates = vec![Date::new(2020, 1, 1), Date::new(2021, 1, 1)];
+        let ts = DiscountTermStructure::new(
+            dates,
+            vec![1.0, 0.95],
+            DayCounter::Actual360,
+            Interpolator::Linear,
+            true,
+        )
+        .unwrap();
+        assert!(ts
+            .advance_to_period(Period::new(-1, TimeUnit::Days))
+            .is_err());
+    }
+
+    #[test]
+    fn test_double_advance_no_error_accumulation() -> Result<()> {
+        let dates = vec![
+            Date::new(2020, 1, 1),
+            Date::new(2020, 4, 1),
+            Date::new(2020, 7, 1),
+            Date::new(2020, 10, 1),
+            Date::new(2021, 1, 1),
+        ];
+        let discount_factors = vec![1.0, 0.97, 0.95, 0.90, 0.85];
+        let day_counter = DayCounter::Actual360;
+        let ts = DiscountTermStructure::new(
+            dates,
+            discount_factors,
+            day_counter,
+            Interpolator::LogLinear,
+            true,
+        )
+        .unwrap();
+
+        let t1 = Date::new(2020, 1, 1) + Period::new(30, TimeUnit::Days);
+        let t2 = Date::new(2020, 1, 1) + Period::new(80, TimeUnit::Days);
+        let eval = Date::new(2020, 9, 1);
+
+        // single advance t0 -> t2
+        let ts_t2_direct = ts.advance_to_date(t2)?;
+        let df_direct = ts_t2_direct.discount_factor(eval)?;
+
+        // double advance t0 -> t1 -> t2
+        let ts_t1 = ts.advance_to_date(t1)?;
+        let ts_t2_chained = ts_t1.advance_to_date(t2)?;
+        let df_chained = ts_t2_chained.discount_factor(eval)?;
+
+        assert!((df_direct - df_chained).abs() < 1e-12);
+        Ok(())
+    }
+
+    /// forward_rate(t1, t2) for two fixed future dates must be invariant to
+    /// reference_date. The df_t0 pattern ensures P(ref,t1) and P(ref,t2) both
+    /// divide by the same P(init_ref, ref), so the ratio P(ref,t2)/P(ref,t1)
+    /// is independent of ref.
+    #[test]
+    fn test_forward_rate_invariant_after_advance() -> Result<()> {
+        let dates = vec![
+            Date::new(2020, 1, 1),
+            Date::new(2020, 4, 1),
+            Date::new(2020, 7, 1),
+            Date::new(2020, 10, 1),
+            Date::new(2021, 1, 1),
+        ];
+        let discount_factors = vec![1.0, 0.97, 0.95, 0.90, 0.85];
+        let ts = DiscountTermStructure::new(
+            dates,
+            discount_factors,
+            DayCounter::Actual360,
+            Interpolator::LogLinear,
+            true,
+        )?;
+        let t_advance = Date::new(2020, 1, 1) + Period::new(30, TimeUnit::Days);
+        let fwd_start = Date::new(2020, 4, 1);
+        let fwd_end   = Date::new(2020, 10, 1);
+
+        let fwd_original = ts.forward_rate(fwd_start, fwd_end, Compounding::Simple, Frequency::Annual, DayCounter::Actual360)?;
+        let fwd_advanced = ts.advance_to_date(t_advance)?.forward_rate(fwd_start, fwd_end, Compounding::Simple, Frequency::Annual, DayCounter::Actual360)?;
+        assert!((fwd_original - fwd_advanced).abs() < 1e-12,
+            "original={fwd_original} advanced={fwd_advanced}");
+        Ok(())
     }
 
     #[test]

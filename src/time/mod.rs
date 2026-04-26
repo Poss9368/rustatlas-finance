@@ -1,3 +1,7 @@
+//! Time utilities for RustAtlas.
+//!
+//! Provides date arithmetic, period/tenor handling, schedule generation,
+//! day count conventions, calendars, and IMM date utilities.
 pub mod calendar;
 pub mod calendars;
 pub mod date;

@@ -1,6 +1,9 @@
 use crate::{
-    cashflows::{cashflow::Cashflow, simplecashflow::SimpleCashflow, traits::Payable},
-    core::traits::HasDiscountCurveId,
+    cashflows::{
+        cashflow::Cashflow,
+        simplecashflow::SimpleCashflow,
+        traits::{HasDiscountCurveId, Payable},
+    },
     currencies::enums::Currency,
     time::date::Date,
     utils::errors::Result,
@@ -229,13 +232,13 @@ mod tests {
             .with_amount(100.0)
             .with_payment_currency(pay_currency)
             .with_exchange_fixing_method(ExchangeGenerationMethod::Triangulation(
-                Triangulation::new(Currency::USD, pay_date - 1 , pay_date + 1),
+                Triangulation::new(Currency::USD, pay_date - 1, pay_date + 1),
             ));
 
         let receive_currency = Currency::CLP;
         let receive_cashflow =
             SimpleCashflow::new(pay_date, receive_currency, Side::Receive).with_amount(100.0);
-        
+
         let fx_forward = FxForward::new(pay_cashflow, receive_cashflow)?;
         assert_eq!(fx_forward.pay_currency(), pay_currency);
         assert_eq!(fx_forward.receive_currency(), receive_currency);

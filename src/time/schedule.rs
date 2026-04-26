@@ -9,20 +9,22 @@ use super::imm::IMM;
 use super::period::Period;
 
 /// # Schedule
-/// A schedule is a sequence of dates. It is defined by an effective date, a termination date and
-/// a tenor.
+/// An ordered sequence of dates defining coupon or payment periods.
+///
+/// Built via `MakeSchedule`. Stores the adjusted dates, the regularity flag
+/// for each period, and the builder parameters used to generate it.
 ///
 /// ## Parameters
-/// * `tenor` - The tenor of the schedule
-/// * `calendar` - The calendar of the schedule
-/// * `convention` - The business day convention of the schedule
-/// * `termination_date_convention` - The business day convention of the termination date
-/// * `rule` - The date generation rule
-/// * `end_of_month` - The end of month flag
-/// * `first_date` - The first date of the schedule
-/// * `next_to_last_date` - The next to last date of the schedule
-/// * `dates` - The dates of the schedule
-/// * `is_regular` - The regularity of the schedule
+/// * `tenor` — Period between consecutive dates.
+/// * `calendar` — Calendar used for business-day adjustments.
+/// * `convention` — Business day convention for intermediate dates.
+/// * `termination_date_convention` — Convention applied to the last date.
+/// * `rule` — Date generation rule (`Forward`, `Backward`, `Zero`, etc.).
+/// * `end_of_month` — If `true`, dates snap to end-of-month.
+/// * `first_date` — Optional stub start date.
+/// * `next_to_last_date` — Optional stub end date.
+/// * `dates` — The generated, adjusted date vector.
+/// * `is_regular` — Whether each period is a regular (non-stub) period.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Schedule {
     tenor: Period,
@@ -38,6 +40,7 @@ pub struct Schedule {
 }
 
 impl Schedule {
+    /// Creates a `Schedule` directly from its components. Prefer `MakeSchedule` for construction.
     pub fn new(
         tenor: Period,
         calendar: Calendar,
@@ -64,6 +67,7 @@ impl Schedule {
         }
     }
 
+    /// Returns an empty `Schedule` with default/null values.
     pub fn empty() -> Schedule {
         Schedule {
             tenor: Period::empty(),
@@ -79,42 +83,52 @@ impl Schedule {
         }
     }
 
+    /// Returns the generated date vector.
     pub fn dates(&self) -> &Vec<Date> {
         return &self.dates;
     }
 
+    /// Returns the regularity flags for each period.
     pub fn is_regular(&self) -> &Vec<bool> {
         return &self.is_regular;
     }
 
+    /// Returns the tenor used to generate the schedule.
     pub fn tenor(&self) -> Period {
         return self.tenor;
     }
 
+    /// Returns the calendar used for business-day adjustments.
     pub fn calendar(&self) -> Calendar {
         return self.calendar.clone();
     }
 
+    /// Returns the business day convention for intermediate dates.
     pub fn convention(&self) -> BusinessDayConvention {
         return self.convention;
     }
 
+    /// Returns the business day convention applied to the termination date.
     pub fn termination_date_convention(&self) -> BusinessDayConvention {
         return self.termination_date_convention;
     }
 
+    /// Returns the date generation rule.
     pub fn rule(&self) -> DateGenerationRule {
         return self.rule;
     }
 
+    /// Returns `true` if dates snap to end-of-month.
     pub fn end_of_month(&self) -> bool {
         return self.end_of_month;
     }
 
+    /// Returns the optional stub first date (`Date::empty()` if not set).
     pub fn first_date(&self) -> Date {
         return self.first_date;
     }
 
+    /// Returns the optional stub next-to-last date (`Date::empty()` if not set).
     pub fn next_to_last_date(&self) -> Date {
         return self.next_to_last_date;
     }

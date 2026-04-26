@@ -6,33 +6,22 @@ use crate::{
     time::date::Date,
 };
 
-/// Trait for objects that can be visited by a visitor that can mutate the object.
+/// Mutating visitor. Implement this to traverse and modify an instrument's cashflows.
 pub trait Visit<T> {
     type Output;
     fn visit(&self, visitable: &mut T) -> Self::Output;
 }
 
-/// Trait for objects that can be visited by a const visitor.
+/// Read-only visitor. Implement this to compute analytics without mutating the instrument.
 pub trait ConstVisit<T> {
     type Output;
     fn visit(&self, visitable: &T) -> Self::Output;
 }
 
-/// Trait for objects that have cashflows.
+/// Implemented by any type that exposes an ordered sequence of `Cashflow`s.
 ///
-/// # methods
-///
-/// - `cashflows` returns an iterator over the cashflows.
-/// - `mut_cashflows` returns an iterator over the cashflows that can be mutated.
-/// - `cashflows_as_vec` returns a vector of references to the cashflows.
-/// - `mut_cashflows_as_vec` returns a vector of mutable references to the cashflows.
-/// - `set_discount_curve_id` sets the discount curve id for all cashflows.
-/// - `set_forecast_curve_id` sets the forecast curve id for all floating rate cashflows.
-/// - `next_cashflow` returns the next cashflow of a given type after a reference date.
-/// - `first_cashflow` returns the first cashflow of a given type.
-/// - `last_cashflow` returns the last cashflow of a given type.
-///
-///
+/// Provides iteration, bulk curve assignment, and cashflow lookup by type and date.
+/// All instruments in the library implement this trait.
 pub trait HasCashflows {
     fn cashflows(&self) -> Box<dyn Iterator<Item = &Cashflow> + '_>;
     fn mut_cashflows(&mut self) -> Box<dyn Iterator<Item = &mut Cashflow> + '_>;

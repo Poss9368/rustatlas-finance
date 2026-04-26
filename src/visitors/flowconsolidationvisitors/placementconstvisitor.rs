@@ -1,8 +1,11 @@
 use crate::{
-    cashflows::{cashflow::Cashflow, traits::Payable}, instruments::bonds::traits::InteresAccrualAtYieldRate, time::{date::Date, enums::TimeUnit, period::Period}, utils::errors::Result, visitors::traits::{ConstVisit, HasCashflows}
+    cashflows::{cashflow::Cashflow, traits::Payable},
+    instruments::bonds::traits::AmortizedCostAccrual,
+    time::{date::Date, enums::TimeUnit, period::Period},
+    utils::errors::Result,
+    visitors::traits::{ConstVisit, HasCashflows},
 };
 use std::collections::BTreeMap;
-
 
 /// ## PlacementMapConstVisitor
 /// This visitor calculates the placement for a given set of instruments, starting from a given evaluation date.
@@ -10,7 +13,7 @@ use std::collections::BTreeMap;
 ///
 /// Parameters
 ///   * `eval_date: Date` - The evaluation date.
-/// 
+///
 /// Output
 ///  * `BTreeMap<Date, f64>` - A map with the date as the key and the placement as the value.
 pub struct PlacementMapConstVisitor {
@@ -19,7 +22,9 @@ pub struct PlacementMapConstVisitor {
 
 impl PlacementMapConstVisitor {
     pub fn new(eval_date: Date) -> Self {
-        PlacementMapConstVisitor { eval_date: eval_date }
+        PlacementMapConstVisitor {
+            eval_date: eval_date,
+        }
     }
 }
 
@@ -66,14 +71,13 @@ pub fn get_placement_map<T: HasCashflows>(
     Ok(placement)
 }
 
-
 /// ## PlacementMapAtYieldRateConstVisitor
 /// This visitor calculates the placement for a given set of instruments, starting from a given evaluation date.
 /// The result is a map with the date as the key and the placement as the value.
-/// 
+///
 /// Parameters
 ///   * `eval_date: Date` - The evaluation date.
-/// 
+///
 /// Output
 ///  * `BTreeMap<Date, f64>` - A map with the date as the key and the placement as the value.
 pub struct PlacementMapAtYieldRateConstVisitor {
@@ -82,11 +86,13 @@ pub struct PlacementMapAtYieldRateConstVisitor {
 
 impl PlacementMapAtYieldRateConstVisitor {
     pub fn new(eval_date: Date) -> Self {
-        PlacementMapAtYieldRateConstVisitor { eval_date: eval_date }
+        PlacementMapAtYieldRateConstVisitor {
+            eval_date: eval_date,
+        }
     }
 }
 
-impl<T: InteresAccrualAtYieldRate> ConstVisit<&[T]> for PlacementMapAtYieldRateConstVisitor {
+impl<T: AmortizedCostAccrual> ConstVisit<&[T]> for PlacementMapAtYieldRateConstVisitor {
     type Output = Result<BTreeMap<Date, f64>>;
     fn visit(&self, inst: &&[T]) -> Self::Output {
         let mut map = get_placement_map_at_yield_rate(inst)?;
@@ -99,8 +105,8 @@ impl<T: InteresAccrualAtYieldRate> ConstVisit<&[T]> for PlacementMapAtYieldRateC
 /// ## get_placement_at_yield_rate
 /// Function to calculate the placement for a given set of instruments, starting from a given evaluation date.
 /// The result is a map with the date as the key and the placement as the value.
-pub fn get_placement_map_at_yield_rate<T: InteresAccrualAtYieldRate>(
-    instruments: &[T]
+pub fn get_placement_map_at_yield_rate<T: AmortizedCostAccrual>(
+    instruments: &[T],
 ) -> Result<BTreeMap<Date, f64>> {
     let mut placement = BTreeMap::new();
     let _ = instruments.iter().try_for_each(|inst| -> Result<()> {
@@ -108,7 +114,7 @@ pub fn get_placement_map_at_yield_rate<T: InteresAccrualAtYieldRate>(
         let clean_price = inst.clean_price(purchase_date)?;
         let entry: &mut f64 = placement.entry(purchase_date).or_insert(0.0);
         *entry += clean_price;
-        
+
         let mut start_date = inst.purchase_date() + Period::new(1, TimeUnit::Days);
         let mut actual_clean_price = inst.clean_price(start_date)?;
         let end_date = inst.accrual_end_date()?;
@@ -123,7 +129,7 @@ pub fn get_placement_map_at_yield_rate<T: InteresAccrualAtYieldRate>(
         }
         Ok(())
     });
-    
+
     Ok(placement)
 }
 

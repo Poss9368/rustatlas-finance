@@ -2,33 +2,51 @@ use std::collections::BTreeMap;
 
 use super::side::Side;
 use super::simplecashflow::SimpleCashflow;
-use super::traits::{Expires, InterestAccrual, Payable, Scalable};
+use super::traits::{
+    Expires, HasDiscountCurveId, HasForecastCurveId, InterestAccrual, Payable, Registrable,
+    Scalable,
+};
 use crate::core::meta::{DiscountFactorRequest, ExchangeRateRequest, ForwardRateRequest};
-use crate::core::traits::{HasCurrency, HasDiscountCurveId, HasForecastCurveId};
+use crate::core::traits::HasCurrency;
+use crate::currencies::enums::Currency;
 use crate::currencies::exchangerategeneration::{ExchangeGenerationMethod, SingleDate};
+use crate::rates::interestrate::InterestRate;
+use crate::time::date::Date;
 use crate::time::enums::TimeUnit;
 use crate::time::period::Period;
-use crate::utils::errors::AtlasError;
-use crate::{
-    core::traits::Registrable,
-    currencies::enums::Currency,
-    rates::interestrate::InterestRate,
-    time::date::Date,
-    utils::errors::Result,
-};
+use crate::utils::errors::{AtlasError, Result};
 use serde::{Deserialize, Serialize};
 
 /// # FixedRateCoupon
-/// A fixed rate coupon is a cashflow that pays a fixed rate of interest on a notional amount.
+/// A coupon that pays a fixed rate of interest on a notional amount over an accrual period.
+///
+/// ## Amount formula
+/// ```text
+/// amount = notional × (compound_factor(accrual_start, accrual_end) - 1)
+/// ```
+/// where `compound_factor` depends on the compounding convention and day counter
+/// of the `InterestRate`. The amount is computed once at construction and updated
+/// whenever `set_rate`, `set_rate_value`, or `set_notional` is called.
+///
+/// ## `set_rate_value` vs `set_rate`
+/// - `set_rate_value(f64)` — updates only the rate scalar, preserving the original
+///   `RateDefinition` (day counter, compounding, frequency).
+/// - `set_rate(InterestRate)` — replaces the full `InterestRate` including its convention.
+///
+/// ## Internal `SimpleCashflow`
+/// Payment metadata (date, currency, discount curve id, FX method) is delegated to
+/// an internal `SimpleCashflow`. Use `cashflow()` / `cashflow_mut()` to access it
+/// directly when needed, but prefer the dedicated builder/setter methods to avoid
+/// leaving the coupon in an inconsistent state.
 ///
 /// ## Parameters
-/// * `notional` - The notional amount of the coupon
-/// * `rate` - The fixed rate of interest
-/// * `accrual_start_date` - The date from which the coupon accrues interest
-/// * `accrual_end_date` - The date until which the coupon accrues interest
-/// * `payment_date` - The date on which the coupon is paid
-/// * `currency` - The currency of the coupon
-/// * `side` - The side of the coupon (Pay or Receive)
+/// * `notional` - The notional amount
+/// * `rate` - The fixed interest rate (includes compounding convention and day counter)
+/// * `accrual_start_date` - Start of the interest accrual period
+/// * `accrual_end_date` - End of the interest accrual period
+/// * `payment_date` - Date on which the coupon is paid
+/// * `currency` - Currency of the coupon
+/// * `side` - `Pay` (outflow) or `Receive` (inflow)
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FixedRateCoupon {
     notional: f64,
@@ -68,11 +86,15 @@ impl FixedRateCoupon {
         self.cashflow.set_discount_curve_id(id);
     }
 
+    /// Updates only the rate scalar, preserving the original `RateDefinition`.
+    /// Use `set_rate` to replace the full `InterestRate` including its convention.
     pub fn set_rate_value(&mut self, rate_value: f64) {
         let rate = InterestRate::from_rate_definition(rate_value, self.rate.rate_definition());
         self.set_rate(rate);
     }
 
+    /// Replaces the full `InterestRate` (scalar + convention) and recomputes the amount.
+    /// Use `set_rate_value` to update only the scalar while keeping the original convention.
     pub fn set_rate(&mut self, rate: InterestRate) {
         self.rate = rate;
         // Update the cashflow amount
@@ -82,6 +104,7 @@ impl FixedRateCoupon {
         );
     }
 
+    /// Updates the notional and recomputes the coupon amount.
     pub fn set_notional(&mut self, notional: f64) {
         self.notional = notional;
         self.cashflow.set_amount(
@@ -101,10 +124,15 @@ impl FixedRateCoupon {
         self.rate
     }
 
+    /// Returns a reference to the internal `SimpleCashflow`.
+    /// Prefer dedicated methods (`payment_date`, `discount_curve_id`, etc.) when possible.
     pub fn cashflow(&self) -> &SimpleCashflow {
         &self.cashflow
     }
 
+    /// Returns a mutable reference to the internal `SimpleCashflow`.
+    /// Use with care — mutating the amount directly will leave the coupon inconsistent
+    /// with its notional and rate. Prefer `set_rate`, `set_rate_value`, or `set_notional`.
     pub fn cashflow_mut(&mut self) -> &mut SimpleCashflow {
         &mut self.cashflow
     }
@@ -213,12 +241,12 @@ impl InterestAccrual for FixedRateCoupon {
 
     fn accrued_amount_map(&self) -> Result<BTreeMap<Date, f64>> {
         let delta = Period::new(1, TimeUnit::Days);
-        let mut start_date = self.accrual_start_date().unwrap();
-        let end_date = self.accrual_end_date().unwrap();
+        let mut start_date = self.accrual_start_date()?;
+        let end_date = self.accrual_end_date()?;
         let mut map = BTreeMap::new();
         map.insert(start_date, 0.0);
         while start_date < end_date {
-            let accrued = self.accrued_amount(start_date, start_date + delta).unwrap();
+            let accrued = self.accrued_amount(start_date, start_date + delta)?;
             let entry = map.entry(start_date + delta).or_insert(0.0);
             *entry += accrued;
             start_date = start_date + delta;
@@ -338,7 +366,8 @@ mod tests {
     }
 
     #[test]
-    fn test_accrual() {
+    fn test_accrual_partial_period() {
+        // Verify accrual for a sub-period within the coupon window
         let notional = 1000.0;
         let rate = InterestRate::new(
             0.05,
@@ -349,29 +378,23 @@ mod tests {
         let accrual_start_date = Date::new(2023, 12, 10);
         let accrual_end_date = Date::new(2024, 3, 30);
         let payment_date = Date::new(2024, 1, 10);
-        let id = 1;
-        let currency = Currency::USD;
-
         let mut coupon = FixedRateCoupon::new(
             notional,
             rate,
             accrual_start_date,
             accrual_end_date,
             payment_date,
-            currency,
+            Currency::USD,
             Side::Receive,
         );
-
-        coupon.set_discount_curve_id(id);
-
+        coupon.set_discount_curve_id(1);
         let star_date = Date::new(2024, 2, 28);
         let end_date = Date::new(2024, 3, 1);
-        let accrued_amount = coupon.accrued_amount(star_date, end_date).unwrap();
-
-        print!(
-            "Accrued amount between {} and {} is {}",
-            star_date, end_date, accrued_amount
-        );
+        let accrued = coupon.accrued_amount(star_date, end_date).unwrap();
+        // 2 days of accrual within the period — must be positive
+        assert!(accrued > 0.0, "accrued={}", accrued);
+        // must be less than the full coupon amount
+        assert!(accrued < coupon.amount().unwrap());
     }
 
     #[test]
@@ -602,5 +625,116 @@ mod tests {
             assert!(*amount >= prev);
             prev = *amount;
         }
+    }
+
+    #[test]
+    fn test_set_rate_preserves_or_changes_definition() {
+        let notional = 1000.0;
+        let original_rate = InterestRate::new(
+            0.03,
+            Compounding::Compounded,
+            Frequency::Annual,
+            DayCounter::Thirty360,
+        );
+        let accrual_start = Date::new(2023, 1, 1);
+        let accrual_end = Date::new(2023, 12, 31);
+        let mut coupon = FixedRateCoupon::new(
+            notional,
+            original_rate,
+            accrual_start,
+            accrual_end,
+            accrual_end,
+            Currency::USD,
+            Side::Receive,
+        );
+        let amount_before = coupon.amount().unwrap();
+
+        // set_rate_value preserves RateDefinition
+        coupon.set_rate_value(0.06);
+        assert_eq!(
+            coupon.rate().rate_definition(),
+            original_rate.rate_definition()
+        );
+        assert!(coupon.amount().unwrap() > amount_before); // higher rate → higher amount
+
+        // set_rate replaces the full InterestRate
+        let new_rate = InterestRate::new(
+            0.03,
+            Compounding::Simple,
+            Frequency::Annual,
+            DayCounter::Actual360,
+        );
+        coupon.set_rate(new_rate);
+        assert_eq!(coupon.rate().rate_definition(), new_rate.rate_definition());
+    }
+
+    #[test]
+    fn test_df_request_uses_discount_curve_id_and_payment_date() -> Result<()> {
+        use crate::core::meta::DiscountFactorRequest;
+        let payment_date = Date::new(2024, 6, 1);
+        let rate = InterestRate::new(
+            0.05,
+            Compounding::Compounded,
+            Frequency::Annual,
+            DayCounter::Thirty360,
+        );
+        let coupon = FixedRateCoupon::new(
+            1000.0,
+            rate,
+            Date::new(2024, 1, 1),
+            payment_date,
+            payment_date,
+            Currency::USD,
+            Side::Receive,
+        )
+        .with_discount_curve_id(42);
+        let req: DiscountFactorRequest = coupon.df_request()?.unwrap();
+        assert_eq!(req.provider_id(), 42);
+        assert_eq!(req.date(), payment_date);
+        Ok(())
+    }
+
+    #[test]
+    fn test_fwd_request_is_none() -> Result<()> {
+        let rate = InterestRate::new(
+            0.05,
+            Compounding::Compounded,
+            Frequency::Annual,
+            DayCounter::Thirty360,
+        );
+        let coupon = FixedRateCoupon::new(
+            1000.0,
+            rate,
+            Date::new(2024, 1, 1),
+            Date::new(2024, 12, 31),
+            Date::new(2024, 12, 31),
+            Currency::USD,
+            Side::Receive,
+        )
+        .with_discount_curve_id(1);
+        assert!(coupon.fwd_request()?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn test_fx_fixing_request_is_none() -> Result<()> {
+        let rate = InterestRate::new(
+            0.05,
+            Compounding::Compounded,
+            Frequency::Annual,
+            DayCounter::Thirty360,
+        );
+        let coupon = FixedRateCoupon::new(
+            1000.0,
+            rate,
+            Date::new(2024, 1, 1),
+            Date::new(2024, 12, 31),
+            Date::new(2024, 12, 31),
+            Currency::USD,
+            Side::Receive,
+        )
+        .with_discount_curve_id(1);
+        assert!(coupon.fx_fixing_request()?.is_none());
+        Ok(())
     }
 }

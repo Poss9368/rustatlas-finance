@@ -17,3 +17,12 @@ pub trait Model: Send + Sync {
     fn gen_fx_data(&self, fx: &ExchangeRateRequest) -> Result<f64>;
     fn gen_fwd_data(&self, fwd: &ForwardRateRequest) -> Result<f64>;
 }
+
+
+/// # StochasticModel
+/// A model that provides stochastic market data based in the current market state.
+pub trait StochasticModel: Model {
+    fn gen_df_paths(&self, df: &DiscountFactorRequest) -> Result<Vec<f64>>;
+    fn gen_fx_paths(&self, fx: &ExchangeRateRequest) -> Result<Vec<f64>>;
+    fn gen_fwd_paths(&self, fwd: &ForwardRateRequest) -> Result<Vec<f64>>;
+}

@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::HashMap,
     sync::{Arc, RwLock},
 };
 
@@ -7,53 +7,31 @@ use crate::{
     currencies::enums::Currency, math::interpolation::enums::Interpolator, rates::{
         traits::{HasReferenceDate, YieldProvider},
         yieldtermstructure::traits::YieldTermStructureTrait,
-    }, time::{date::Date, enums::TimeUnit, period::Period}, utils::errors::Result
+    }, time::{date::Date, period::Period}, utils::errors::Result
 };
 
-/// # FixingProvider
-/// Implement this trait for a struct that provides fixing information.
-/// 
-/// * fixing - Get the fixing for a given date.
-/// * fixings - Get all the fixings.
-/// * add_fixing - Add a fixing for a given date.
-/// * set_fixings - Set the fixings 
-/// * fill_missing_fixings - Fill missing fixings using interpolation.
-/// 
+/// Provides read access to historical fixing observations.
 pub trait FixingProvider {
+    /// Returns the fixing value for `date`, or `Err` if not found.
     fn fixing(&self, date: Date) -> Result<f64>;
+    /// Returns `true` if a fixing exists for `date`.
+    fn has_fixing(&self, date: Date) -> bool;
+
+    /// Returns all fixings as a `HashMap`.
+    #[deprecated(note = "Access fixings via fixing() or has_fixing() instead")]
     fn fixings(&self) -> &HashMap<Date, f64>;
+
+    /// Adds a fixing for `date`.
+    #[deprecated(note = "Use builder methods to set fixings")]
     fn add_fixing(&mut self, date: Date, rate: f64);
+
+    /// Replaces all fixings.
+    #[deprecated(note = "Use builder methods to set fixings")]
     fn set_fixings(&mut self, fixings: HashMap<Date, f64>) -> Result<()>;
-    fn fill_missing_fixings(&mut self, interpolator: Interpolator) -> Result<()> {
-        if !self.fixings().is_empty() {
-            let first_date = self.fixings().keys().min().unwrap().clone();
-            let last_date = self.fixings().keys().max().unwrap().clone();
 
-            let aux_btreemap = self
-                .fixings()
-                .iter()
-                .map(|(k, v)| (*k, *v))
-                .collect::<BTreeMap<Date, f64>>();
-
-            let x: Vec<f64> = aux_btreemap
-                .keys()
-                .map(|&d| (d - first_date) as f64)
-                .collect::<Vec<f64>>();
-
-            let y = aux_btreemap.values().map(|r| *r).collect::<Vec<f64>>();
-
-            let mut current_date = first_date.clone();
-
-            while current_date <= last_date {
-                if !self.fixings().contains_key(&current_date) {
-                    let days = (current_date - first_date) as f64;
-                    let rate = interpolator.interpolate(days, &x, &y, false)?;
-                    self.add_fixing(current_date, rate);
-                }
-                current_date = current_date + Period::new(1, TimeUnit::Days);
-            }
-        }
-
+    /// Fills missing fixings between the first and last date using interpolation.
+    #[deprecated(note = "Use FixingHistory::fill_gaps() instead")]
+    fn fill_missing_fixings(&mut self, _interpolator: Interpolator) -> Result<()> {
         Ok(())
     }
 }

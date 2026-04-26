@@ -1,6 +1,5 @@
 use crate::{
-    cashflows::traits::Payable,
-    core::traits::Registrable,
+    cashflows::traits::{Payable, Registrable},
     models::traits::Model,
     time::date::Date,
     utils::errors::{AtlasError, Result},
@@ -8,10 +7,12 @@ use crate::{
 };
 use std::collections::BTreeMap;
 
-/// # NPVByDateConstVisitor
-/// NPVByDateConstVisitor is a visitor that calculates the NPV of an instrument and returns the result in a BTreeMap
-/// where the key is the payment date of the cashflow and the value is the NPV of the cashflow.
-/// It assumes that the cashflows of the instrument have already been fixed.
+/// Calculates the NPV of an instrument bucketed by payment date.
+///
+/// Returns a `BTreeMap<Date, f64>` where each key is a payment date and the value is the
+/// sum of discounted cashflows on that date. The reference date is always present with value 0.
+///
+/// Handles multi-currency instruments the same way as `NPVConstVisitor`.
 pub struct NPVByDateConstVisitor<'a> {
     model: &'a dyn Model,
     include_today_cashflows: bool,
@@ -28,9 +29,20 @@ impl<'a> NPVByDateConstVisitor<'a> {
             in_local_currency: false,
         }
     }
+    pub fn with_include_today_cashflows(mut self, include_today_cashflows: bool) -> Self {
+        self.include_today_cashflows = include_today_cashflows;
+        self
+    }
+
+    pub fn with_in_local_currency(mut self, in_local_currency: bool) -> Self {
+        self.in_local_currency = in_local_currency;
+        self
+    }
+
     pub fn set_include_today_cashflows(&mut self, include_today_cashflows: bool) {
         self.include_today_cashflows = include_today_cashflows;
     }
+
     pub fn set_in_local_currency(&mut self, in_local_currency: bool) {
         self.in_local_currency = in_local_currency;
     }

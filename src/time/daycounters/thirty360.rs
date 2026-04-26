@@ -1,12 +1,17 @@
 use super::traits::DayCountProvider;
 use crate::time::date::Date;
 
-/// # Thirty360 (ISMA)
-/// Convention: if the starting date is the 31st of a
-/// month, it becomes equal to the 30th of the same month.
-/// If the ending date is the 31st of a month and the starting
-/// date is the 30th or 31th of a month, the ending date
-/// also becomes equal to the 30th of the month.
+/// # Thirty360 (ISMA / Bond Basis)
+/// 30/360 day count convention.
+///
+/// Day count rule:
+/// - If the starting date is the 31st, it becomes the 30th of the same month.
+/// - If the ending date is the 31st **and** the starting date is the 30th or 31st,
+///   the ending date also becomes the 30th.
+///
+/// Formula: `(360*(y2-y1) + 30*(m2-m1) + (d2-d1)) / 360`
+///
+/// # Example
 /// ```
 /// use rustatlas::prelude::*;
 ///
@@ -37,15 +42,17 @@ impl DayCountProvider for Thirty360 {
     }
 }
 
-/// # Thirty360US
-/// convention: if the starting date is the 31st of a month or
-/// the last day of February, it becomes equal to the 30th of the
-/// same month.  If the ending date is the 31st of a month and the
-/// starting date is the 30th or 31th of a month, the ending date
-/// becomes equal to the 30th.  If the ending date is the last of
-/// February and the starting date is also the last of February,
-/// the ending date becomes equal to the 30th.
-/// Also known as "30/360" or "360/360".
+/// # Thirty360US (US / NASD)
+/// 30/360 US day count convention, also known as "30/360" or "360/360".
+///
+/// Day count rule:
+/// - If the starting date is the 31st or the last day of February, it becomes the 30th.
+/// - If the ending date is the 31st **and** the starting date is the 30th or 31st,
+///   the ending date becomes the 30th.
+/// - If the ending date is the last day of February **and** the starting date is also
+///   the last day of February, the ending date becomes the 30th.
+///
+/// # Example
 /// ```
 /// use rustatlas::prelude::*;
 ///

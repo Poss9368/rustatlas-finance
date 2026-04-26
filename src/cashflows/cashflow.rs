@@ -9,7 +9,7 @@ use crate::{
     cashflows::indexfxcashflow::IndexFxCashflow,
     core::{
         meta::{DiscountFactorRequest, ExchangeRateRequest, ForwardRateRequest},
-        traits::{HasCurrency, HasDiscountCurveId, HasForecastCurveId, Registrable},
+        traits::HasCurrency,
     },
     currencies::{enums::Currency, exchangerategeneration::ExchangeGenerationMethod},
     time::date::Date,
@@ -21,11 +21,30 @@ use super::{
     floatingratecoupon::FloatingRateCoupon,
     side::Side,
     simplecashflow::SimpleCashflow,
-    traits::{InterestAccrual, Payable, RequiresFixingRate, Scalable},
+    traits::{
+        HasDiscountCurveId, HasForecastCurveId, InterestAccrual, Payable, Registrable,
+        RequiresFixingExchangeRate, RequiresFixingRate, Scalable,
+    },
 };
 
 /// # Cashflow
-/// Enum that represents a cashflow.
+/// The central enum of the cashflow system. Every financial instrument is composed
+/// of a `Vec<Cashflow>` that the visitor pattern traverses to compute analytics.
+///
+/// ## Variants
+/// - `Redemption` — principal repayment (outflow from borrower, inflow to lender).
+/// - `Disbursement` — principal disbursement (inflow to borrower, outflow from lender).
+/// - `FixedRateCoupon` — interest payment at a fixed rate over an accrual period.
+/// - `FloatingRateCoupon` — interest payment at a floating rate; requires `FixingVisitor`
+///   to resolve the forward rate before pricing.
+/// - `IndexFxCashflow` — principal payment indexed to an FX rate; requires `FixingFxVisitor`
+///   to resolve the FX rate before pricing.
+///
+/// ## Trait implementations
+/// All variants implement `Payable`, `HasCurrency`, `HasDiscountCurveId`, `Registrable`,
+/// and `Scalable` by delegating to the inner type.
+/// `InterestAccrual` and `RequiresFixingRate` are implemented with variant-specific
+/// behaviour (non-coupon variants return `Err` or `Ok(None)` respectively).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub enum Cashflow {
     Redemption(SimpleCashflow),
@@ -35,15 +54,25 @@ pub enum Cashflow {
     IndexFxCashflow(IndexFxCashflow),
 }
 
+/// Delegates a method call to the inner type of each `Cashflow` variant.
+/// All variants must implement the method with the same signature.
+///
+/// Usage: `delegate!(self, method_name, arg1, arg2, ...)`
+macro_rules! delegate {
+    ($self:expr, $method:ident $(, $arg:expr)*) => {
+        match $self {
+            Cashflow::Redemption(c)         => c.$method($($arg),*),
+            Cashflow::Disbursement(c)       => c.$method($($arg),*),
+            Cashflow::FixedRateCoupon(c)    => c.$method($($arg),*),
+            Cashflow::FloatingRateCoupon(c) => c.$method($($arg),*),
+            Cashflow::IndexFxCashflow(c)    => c.$method($($arg),*),
+        }
+    };
+}
+
 impl Cashflow {
     pub fn set_discount_curve_id(&mut self, id: usize) {
-        match self {
-            Cashflow::Redemption(cashflow) => cashflow.set_discount_curve_id(id),
-            Cashflow::Disbursement(cashflow) => cashflow.set_discount_curve_id(id),
-            Cashflow::FixedRateCoupon(coupon) => coupon.set_discount_curve_id(id),
-            Cashflow::FloatingRateCoupon(coupon) => coupon.set_discount_curve_id(id),
-            Cashflow::IndexFxCashflow(coupon) => coupon.set_discount_curve_id(id),
-        }
+        delegate!(self, set_discount_curve_id, id)
     }
 
     pub fn set_forecast_curve_id(&mut self, id: usize) {
@@ -68,161 +97,61 @@ impl From<CashflowType> for String {
 
 impl Payable for Cashflow {
     fn amount(&self) -> Result<f64> {
-        match self {
-            Cashflow::Redemption(cashflow) => cashflow.amount(),
-            Cashflow::Disbursement(cashflow) => cashflow.amount(),
-            Cashflow::FixedRateCoupon(coupon) => coupon.amount(),
-            Cashflow::FloatingRateCoupon(coupon) => coupon.amount(),
-            Cashflow::IndexFxCashflow(coupon) => coupon.amount(),
-        }
+        delegate!(self, amount)
     }
-
     fn side(&self) -> Side {
-        match self {
-            Cashflow::Redemption(cashflow) => cashflow.side(),
-            Cashflow::Disbursement(cashflow) => cashflow.side(),
-            Cashflow::FixedRateCoupon(coupon) => coupon.side(),
-            Cashflow::FloatingRateCoupon(coupon) => coupon.side(),
-            Cashflow::IndexFxCashflow(coupon) => coupon.side(),
-        }
+        delegate!(self, side)
     }
-
     fn payment_date(&self) -> Date {
-        match self {
-            Cashflow::Redemption(cashflow) => cashflow.payment_date(),
-            Cashflow::Disbursement(cashflow) => cashflow.payment_date(),
-            Cashflow::FixedRateCoupon(coupon) => coupon.payment_date(),
-            Cashflow::FloatingRateCoupon(coupon) => coupon.payment_date(),
-            Cashflow::IndexFxCashflow(coupon) => coupon.payment_date(),
-        }
+        delegate!(self, payment_date)
     }
-
     fn payment_currency(&self) -> Result<Currency> {
-        match self {
-            Cashflow::Redemption(cashflow) => cashflow.payment_currency(),
-            Cashflow::Disbursement(cashflow) => cashflow.payment_currency(),
-            Cashflow::FixedRateCoupon(coupon) => coupon.payment_currency(),
-            Cashflow::FloatingRateCoupon(coupon) => coupon.payment_currency(),
-            Cashflow::IndexFxCashflow(coupon) => coupon.payment_currency(),
-        }
+        delegate!(self, payment_currency)
     }
-
     fn exchange_fixing_method(&self) -> Result<&Option<ExchangeGenerationMethod>> {
-        match self {
-            Cashflow::Redemption(cashflow) => cashflow.exchange_fixing_method(),
-            Cashflow::Disbursement(cashflow) => cashflow.exchange_fixing_method(),
-            Cashflow::FixedRateCoupon(coupon) => coupon.exchange_fixing_method(),
-            Cashflow::FloatingRateCoupon(coupon) => coupon.exchange_fixing_method(),
-            Cashflow::IndexFxCashflow(coupon) => coupon.exchange_fixing_method(),
-        }
+        delegate!(self, exchange_fixing_method)
     }
 }
 
 impl HasCurrency for Cashflow {
     fn currency(&self) -> Result<Currency> {
-        match self {
-            Cashflow::Redemption(cashflow) => cashflow.currency(),
-            Cashflow::Disbursement(cashflow) => cashflow.currency(),
-            Cashflow::FixedRateCoupon(coupon) => coupon.currency(),
-            Cashflow::FloatingRateCoupon(coupon) => coupon.currency(),
-            Cashflow::IndexFxCashflow(coupon) => coupon.currency(),
-        }
+        delegate!(self, currency)
     }
 }
 
 impl HasDiscountCurveId for Cashflow {
     fn discount_curve_id(&self) -> Result<usize> {
-        match self {
-            Cashflow::Redemption(cashflow) => cashflow.discount_curve_id(),
-            Cashflow::Disbursement(cashflow) => cashflow.discount_curve_id(),
-            Cashflow::FixedRateCoupon(coupon) => coupon.discount_curve_id(),
-            Cashflow::FloatingRateCoupon(coupon) => coupon.discount_curve_id(),
-            Cashflow::IndexFxCashflow(coupon) => coupon.discount_curve_id(),
-        }
+        delegate!(self, discount_curve_id)
     }
 }
 
 impl HasForecastCurveId for Cashflow {
     fn forecast_curve_id(&self) -> Result<usize> {
-        match self {
-            Cashflow::Redemption(cashflow) => cashflow.forecast_curve_id(),
-            Cashflow::Disbursement(cashflow) => cashflow.forecast_curve_id(),
-            Cashflow::FixedRateCoupon(coupon) => coupon.forecast_curve_id(),
-            Cashflow::FloatingRateCoupon(coupon) => coupon.forecast_curve_id(),
-            Cashflow::IndexFxCashflow(coupon) => coupon.forecast_curve_id(),
-        }
+        delegate!(self, forecast_curve_id)
     }
 }
 
 impl Registrable for Cashflow {
     fn set_id(&mut self, id: usize) {
-        match self {
-            Cashflow::Redemption(cashflow) => cashflow.set_id(id),
-            Cashflow::Disbursement(cashflow) => cashflow.set_id(id),
-            Cashflow::FixedRateCoupon(coupon) => coupon.set_id(id),
-            Cashflow::FloatingRateCoupon(coupon) => coupon.set_id(id),
-            Cashflow::IndexFxCashflow(coupon) => coupon.set_id(id),
-        }
+        delegate!(self, set_id, id)
     }
-
     fn id(&self) -> Result<usize> {
-        match self {
-            Cashflow::Redemption(cashflow) => cashflow.id(),
-            Cashflow::Disbursement(cashflow) => cashflow.id(),
-            Cashflow::FixedRateCoupon(coupon) => coupon.id(),
-            Cashflow::FloatingRateCoupon(coupon) => coupon.id(),
-            Cashflow::IndexFxCashflow(coupon) => coupon.id(),
-        }
+        delegate!(self, id)
     }
-
     fn df_request(&self) -> Result<Option<DiscountFactorRequest>> {
-        match self {
-            Cashflow::Redemption(cashflow) => cashflow.df_request(),
-            Cashflow::Disbursement(cashflow) => cashflow.df_request(),
-            Cashflow::FixedRateCoupon(coupon) => coupon.df_request(),
-            Cashflow::FloatingRateCoupon(coupon) => coupon.df_request(),
-            Cashflow::IndexFxCashflow(coupon) => coupon.df_request(),
-        }
+        delegate!(self, df_request)
     }
-
     fn fwd_request(&self) -> Result<Option<ForwardRateRequest>> {
-        match self {
-            Cashflow::Redemption(cashflow) => cashflow.fwd_request(),
-            Cashflow::Disbursement(cashflow) => cashflow.fwd_request(),
-            Cashflow::FixedRateCoupon(coupon) => coupon.fwd_request(),
-            Cashflow::FloatingRateCoupon(coupon) => coupon.fwd_request(),
-            Cashflow::IndexFxCashflow(coupon) => coupon.fwd_request(),
-        }
+        delegate!(self, fwd_request)
     }
-
     fn fx_request(&self) -> Result<Option<ExchangeRateRequest>> {
-        match self {
-            Cashflow::Redemption(cashflow) => cashflow.fx_request(),
-            Cashflow::Disbursement(cashflow) => cashflow.fx_request(),
-            Cashflow::FixedRateCoupon(coupon) => coupon.fx_request(),
-            Cashflow::FloatingRateCoupon(coupon) => coupon.fx_request(),
-            Cashflow::IndexFxCashflow(coupon) => coupon.fx_request(),
-        }
+        delegate!(self, fx_request)
     }
-
     fn fx_fwd_request(&self) -> Result<Option<ExchangeRateRequest>> {
-        match self {
-            Cashflow::Redemption(cashflow) => cashflow.fx_fwd_request(),
-            Cashflow::Disbursement(cashflow) => cashflow.fx_fwd_request(),
-            Cashflow::FixedRateCoupon(coupon) => coupon.fx_fwd_request(),
-            Cashflow::FloatingRateCoupon(coupon) => coupon.fx_fwd_request(),
-            Cashflow::IndexFxCashflow(coupon) => coupon.fx_fwd_request(),
-        }
+        delegate!(self, fx_fwd_request)
     }
-
     fn fx_fixing_request(&self) -> Result<Option<ExchangeRateRequest>> {
-        match self {
-            Cashflow::Redemption(cashflow) => cashflow.fx_fixing_request(),
-            Cashflow::Disbursement(cashflow) => cashflow.fx_fixing_request(),
-            Cashflow::FixedRateCoupon(coupon) => coupon.fx_fixing_request(),
-            Cashflow::FloatingRateCoupon(coupon) => coupon.fx_fixing_request(),
-            Cashflow::IndexFxCashflow(coupon) => coupon.fx_fixing_request(),
-        }
+        delegate!(self, fx_fixing_request)
     }
 }
 
@@ -271,6 +200,15 @@ impl InterestAccrual for Cashflow {
     }
 }
 
+impl RequiresFixingExchangeRate for Cashflow {
+    fn set_fixing_exchange_rate(&mut self, fixing_exchange_rate: f64) {
+        match self {
+            Cashflow::IndexFxCashflow(cf) => cf.set_fixing_exchange_rate(fixing_exchange_rate),
+            _ => (),
+        }
+    }
+}
+
 impl RequiresFixingRate for Cashflow {
     fn set_fixing_rate(&mut self, fixing_rate: f64) {
         match self {
@@ -296,13 +234,7 @@ impl RequiresFixingRate for Cashflow {
 
 impl Scalable for Cashflow {
     fn scale(&mut self, factor: f64) -> Result<()> {
-        match self {
-            Cashflow::Redemption(cashflow) => cashflow.scale(factor),
-            Cashflow::Disbursement(cashflow) => cashflow.scale(factor),
-            Cashflow::FixedRateCoupon(coupon) => coupon.scale(factor),
-            Cashflow::FloatingRateCoupon(coupon) => coupon.scale(factor),
-            Cashflow::IndexFxCashflow(coupon) => coupon.scale(factor),
-        }
+        delegate!(self, scale, factor)
     }
 }
 
@@ -321,7 +253,7 @@ impl Display for Cashflow {
                 "type:".bold().yellow(),
                 "redemp".cyan(),
                 " - ".white().bold(),
-                "amount: ".bold().yellow(),
+                "amount:".bold().yellow(),
                 format!("{:.2} {} pay in {}", amount, currency, payment_currency).cyan(),
                 "side:".bold().yellow(),
                 format!("{:?}", cashflow.side()).cyan()
@@ -356,8 +288,10 @@ impl Display for Cashflow {
                 "acc ".bold().yellow(),
                 format!(
                     "{} - {}",
-                    coupon.accrual_start_date().unwrap_or(Date::new(1970, 1, 1)),
-                    coupon.accrual_end_date().unwrap_or(Date::new(1970, 1, 1))
+                    coupon
+                        .accrual_start_date()
+                        .unwrap_or_else(|_| Date::empty()),
+                    coupon.accrual_end_date().unwrap_or_else(|_| Date::empty())
                 )
                 .cyan()
             ),
@@ -378,8 +312,10 @@ impl Display for Cashflow {
                 "acc ".bold().yellow(),
                 format!(
                     "{} - {}",
-                    coupon.accrual_start_date().unwrap_or(Date::new(1970, 1, 1)),
-                    coupon.accrual_end_date().unwrap_or(Date::new(1970, 1, 1))
+                    coupon
+                        .accrual_start_date()
+                        .unwrap_or_else(|_| Date::empty()),
+                    coupon.accrual_end_date().unwrap_or_else(|_| Date::empty())
                 )
                 .cyan(),
                 "fix ".bold().yellow(),
@@ -387,12 +323,14 @@ impl Display for Cashflow {
                     "{} - {}",
                     coupon
                         .fixing_start_date()
-                        .unwrap_or(None)
-                        .unwrap_or(Date::new(1970, 1, 1)),
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(Date::empty),
                     coupon
                         .fixing_end_date()
-                        .unwrap_or(None)
-                        .unwrap_or(Date::new(1970, 1, 1))
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(Date::empty)
                 )
                 .cyan()
             ),
@@ -414,7 +352,10 @@ impl Display for Cashflow {
 }
 
 /// # CashflowType
-/// Enum that represents the type of a cashflow.
+/// Lightweight tag enum identifying the variant of a `Cashflow` without carrying data.
+/// Useful for filtering, grouping, and serialization metadata.
+///
+/// Use `CashflowType::from(&cashflow)` to obtain the type of an existing cashflow.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CashflowType {
     Redemption,
@@ -422,6 +363,18 @@ pub enum CashflowType {
     FixedRateCoupon,
     FloatingRateCoupon,
     IndexFxCashflow,
+}
+
+impl From<&Cashflow> for CashflowType {
+    fn from(cf: &Cashflow) -> Self {
+        match cf {
+            Cashflow::Redemption(_) => CashflowType::Redemption,
+            Cashflow::Disbursement(_) => CashflowType::Disbursement,
+            Cashflow::FixedRateCoupon(_) => CashflowType::FixedRateCoupon,
+            Cashflow::FloatingRateCoupon(_) => CashflowType::FloatingRateCoupon,
+            Cashflow::IndexFxCashflow(_) => CashflowType::IndexFxCashflow,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -513,5 +466,221 @@ mod tests {
         ));
         assert!(matches!(cashflow.fixing_start_date(), Ok(None)));
         assert!(matches!(cashflow.fixing_end_date(), Ok(None)));
+    }
+
+    #[test]
+    fn cashflow_type_from_cashflow() {
+        use crate::cashflows::{
+            fixedratecoupon::FixedRateCoupon, floatingratecoupon::FloatingRateCoupon,
+            indexfxcashflow::IndexFxCashflow,
+        };
+        use crate::rates::{
+            enums::Compounding,
+            interestrate::{InterestRate, RateDefinition},
+        };
+        use crate::time::{daycounter::DayCounter, enums::Frequency};
+
+        let date = Date::new(2024, 1, 1);
+        let rate = InterestRate::new(
+            0.05,
+            Compounding::Compounded,
+            Frequency::Annual,
+            DayCounter::Actual360,
+        );
+        let rate_def = RateDefinition::new(
+            DayCounter::Actual360,
+            Compounding::Simple,
+            Frequency::Annual,
+        );
+
+        let redemption =
+            Cashflow::Redemption(SimpleCashflow::new(date, Currency::USD, Side::Receive));
+        let disbursement =
+            Cashflow::Disbursement(SimpleCashflow::new(date, Currency::USD, Side::Pay));
+        let fixed = Cashflow::FixedRateCoupon(FixedRateCoupon::new(
+            1000.0,
+            rate,
+            date,
+            date,
+            date,
+            Currency::USD,
+            Side::Receive,
+        ));
+        let floating = Cashflow::FloatingRateCoupon(FloatingRateCoupon::new(
+            1000.0,
+            0.01,
+            date,
+            date,
+            date,
+            rate_def,
+            Currency::USD,
+            Side::Receive,
+        ));
+        let indexfx = Cashflow::IndexFxCashflow(IndexFxCashflow::new(
+            1000.0,
+            Currency::CLP,
+            Currency::USD,
+            date,
+            Side::Receive,
+        ));
+
+        assert_eq!(CashflowType::from(&redemption), CashflowType::Redemption);
+        assert_eq!(
+            CashflowType::from(&disbursement),
+            CashflowType::Disbursement
+        );
+        assert_eq!(CashflowType::from(&fixed), CashflowType::FixedRateCoupon);
+        assert_eq!(
+            CashflowType::from(&floating),
+            CashflowType::FloatingRateCoupon
+        );
+        assert_eq!(CashflowType::from(&indexfx), CashflowType::IndexFxCashflow);
+    }
+
+    #[test]
+    fn cashflow_type_to_string_all_variants() {
+        assert_eq!(String::from(CashflowType::Redemption), "Redemption");
+        assert_eq!(String::from(CashflowType::Disbursement), "Disbursement");
+        assert_eq!(
+            String::from(CashflowType::FixedRateCoupon),
+            "FixedRateCoupon"
+        );
+        assert_eq!(
+            String::from(CashflowType::FloatingRateCoupon),
+            "FloatingRateCoupon"
+        );
+        assert_eq!(
+            String::from(CashflowType::IndexFxCashflow),
+            "IndexFxCashflow"
+        );
+    }
+
+    #[test]
+    fn set_forecast_curve_id_only_affects_floating() {
+        use crate::cashflows::floatingratecoupon::FloatingRateCoupon;
+        use crate::cashflows::traits::HasForecastCurveId;
+        use crate::rates::enums::Compounding;
+        use crate::rates::interestrate::RateDefinition;
+        use crate::time::{daycounter::DayCounter, enums::Frequency};
+
+        let date = Date::new(2024, 1, 1);
+        let rate_def = RateDefinition::new(
+            DayCounter::Actual360,
+            Compounding::Simple,
+            Frequency::Annual,
+        );
+
+        let mut floating = Cashflow::FloatingRateCoupon(FloatingRateCoupon::new(
+            1000.0,
+            0.01,
+            date,
+            date,
+            date,
+            rate_def,
+            Currency::USD,
+            Side::Receive,
+        ));
+        let mut redemption =
+            Cashflow::Redemption(SimpleCashflow::new(date, Currency::USD, Side::Receive));
+
+        floating.set_forecast_curve_id(99);
+        assert_eq!(floating.forecast_curve_id().unwrap(), 99);
+
+        // silently ignored for non-floating variants
+        redemption.set_forecast_curve_id(99);
+        assert!(redemption.forecast_curve_id().is_err());
+    }
+
+    #[test]
+    fn display_all_variants() {
+        use crate::cashflows::{
+            fixedratecoupon::FixedRateCoupon, floatingratecoupon::FloatingRateCoupon,
+            indexfxcashflow::IndexFxCashflow,
+        };
+        use crate::rates::{
+            enums::Compounding,
+            interestrate::{InterestRate, RateDefinition},
+        };
+        use crate::time::{daycounter::DayCounter, enums::Frequency};
+
+        let date = Date::new(2024, 1, 1);
+        let rate = InterestRate::new(
+            0.05,
+            Compounding::Compounded,
+            Frequency::Annual,
+            DayCounter::Actual360,
+        );
+        let rate_def = RateDefinition::new(
+            DayCounter::Actual360,
+            Compounding::Simple,
+            Frequency::Annual,
+        );
+
+        let cases: Vec<(&str, Cashflow)> = vec![
+            (
+                "redemp",
+                Cashflow::Redemption(
+                    SimpleCashflow::new(date, Currency::USD, Side::Receive).with_amount(100.0),
+                ),
+            ),
+            (
+                "disb",
+                Cashflow::Disbursement(
+                    SimpleCashflow::new(date, Currency::USD, Side::Pay).with_amount(100.0),
+                ),
+            ),
+            (
+                "fix cpn",
+                Cashflow::FixedRateCoupon(
+                    FixedRateCoupon::new(
+                        1000.0,
+                        rate,
+                        date,
+                        date,
+                        date,
+                        Currency::USD,
+                        Side::Receive,
+                    )
+                    .with_discount_curve_id(1),
+                ),
+            ),
+            (
+                "float cpn",
+                Cashflow::FloatingRateCoupon(
+                    FloatingRateCoupon::new(
+                        1000.0,
+                        0.01,
+                        date,
+                        date,
+                        date,
+                        rate_def,
+                        Currency::USD,
+                        Side::Receive,
+                    )
+                    .with_discount_curve_id(1),
+                ),
+            ),
+            (
+                "indexfx",
+                Cashflow::IndexFxCashflow(
+                    IndexFxCashflow::new(1000.0, Currency::CLP, Currency::USD, date, Side::Receive)
+                        .with_discount_curve_id(1),
+                ),
+            ),
+        ];
+
+        for (expected_type, cf) in &cases {
+            let display = format!("{}", cf);
+            assert!(
+                display.contains("Pay date:"),
+                "missing 'Pay date:' for {}",
+                expected_type
+            );
+            assert!(
+                display.contains(expected_type),
+                "missing type '{}'",
+                expected_type
+            );
+        }
     }
 }

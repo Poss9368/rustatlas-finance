@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     core::{
         meta::{DiscountFactorRequest, ExchangeRateRequest, ForwardRateRequest},
-        traits::{HasCurrency, HasDiscountCurveId, HasForecastCurveId, Registrable},
+        traits::HasCurrency,
     },
     currencies::{
         enums::Currency,
@@ -19,24 +19,42 @@ use crate::{
 use super::{
     side::Side,
     simplecashflow::SimpleCashflow,
-    traits::{Expires, InterestAccrual, Payable, RequiresFixingRate, Scalable},
+    traits::{
+        Expires, HasDiscountCurveId, HasForecastCurveId, InterestAccrual, Payable, Registrable,
+        RequiresFixingRate, Scalable,
+    },
 };
 
 /// # FloatingRateCoupon
-/// A floating rate coupon is a cashflow that pays a floating rate of interest on a notional amount.
+/// A coupon that pays a floating rate of interest on a notional amount.
+///
+/// ## Amount formula
+/// ```text
+/// amount = notional × (compound_factor(fixing_rate + spread, start, end) - 1)
+/// ```
+/// The amount is `None` until `set_fixing_rate` is called. The `FixingVisitor`
+/// resolves the forward rate from the market model and calls `set_fixing_rate`
+/// before any NPV or accrual visitor runs.
+///
+/// ## Fixing dates vs accrual dates
+/// - `accrual_start_date` / `accrual_end_date` — the period over which interest accrues.
+/// - `fixing_start_date` / `fixing_end_date` — the observation window for the forward rate.
+///   Defaults to the accrual dates. Override with `set_fixing_dates` for in-arrears
+///   or other non-standard fixing conventions.
+///
+/// ## `fixing_request()`
+/// Builds the `ForwardRateRequest` that the `FixingVisitor` uses to query the model.
+/// Requires `forecast_curve_id` to be set.
 ///
 /// ## Parameters
-/// * `notional` - The notional amount of the coupon
-/// * `spread` - The spread over the floating rate
-/// * `accrual_start_date` - The date from which the coupon accrues interest
-/// * `accrual_end_date` - The date until which the coupon accrues interest
-/// * `payment_date` - The date on which the coupon is paid
-/// * `fixing_date` - The date from which the floating rate is observed
-/// * `rate_definition` - The definition of the floating rate
-/// * `discount_curve_id` - The ID of the discount curve used to calculate the present value of the coupon
-/// * `forecast_curve_id` - The ID of the forecast curve used to calculate the present value of the coupon
-/// * `currency` - The currency of the coupon
-/// * `side` - The side of the coupon (Pay or Receive)
+/// * `notional` - The notional amount
+/// * `spread` - Spread added to the fixing rate
+/// * `accrual_start_date` - Start of the interest accrual period
+/// * `accrual_end_date` - End of the interest accrual period
+/// * `payment_date` - Date on which the coupon is paid
+/// * `rate_definition` - Convention for converting the fixing rate to a DF
+/// * `currency` - Currency of the coupon
+/// * `side` - `Pay` (outflow) or `Receive` (inflow)
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FloatingRateCoupon {
     notional: f64,
@@ -76,39 +94,47 @@ impl FloatingRateCoupon {
         }
     }
 
+    /// Sets fixing dates. Builder variant of `set_fixing_dates`.
+    /// Override when the fixing window differs from the accrual window.
     pub fn with_fixing_dates(
-        &mut self,
+        mut self,
         fixing_start_date: Date,
         fixing_end_date: Date,
-    ) -> &mut FloatingRateCoupon {
+    ) -> FloatingRateCoupon {
         self.fixing_start_date = Some(fixing_start_date);
         self.fixing_end_date = Some(fixing_end_date);
         self
     }
 
+    /// Mutates fixing dates in place. Builder variant: `with_fixing_dates`.
     pub fn set_fixing_dates(&mut self, fixing_start_date: Date, fixing_end_date: Date) {
         self.fixing_start_date = Some(fixing_start_date);
         self.fixing_end_date = Some(fixing_end_date);
     }
 
+    /// Sets the discount curve id. Builder variant of `set_discount_curve_id`.
     pub fn with_discount_curve_id(mut self, id: usize) -> FloatingRateCoupon {
         self.cashflow.set_discount_curve_id(id);
         self
     }
 
+    /// Sets the forecast curve id. Builder variant of `set_forecast_curve_id`.
     pub fn with_forecast_curve_id(mut self, id: usize) -> FloatingRateCoupon {
         self.forecast_curve_id = Some(id);
         self
     }
 
+    /// Mutates the discount curve id in place. Builder variant: `with_discount_curve_id`.
     pub fn set_discount_curve_id(&mut self, id: usize) {
         self.cashflow.set_discount_curve_id(id);
     }
 
+    /// Mutates the forecast curve id in place. Builder variant: `with_forecast_curve_id`.
     pub fn set_forecast_curve_id(&mut self, id: usize) {
         self.forecast_curve_id = Some(id);
     }
 
+    /// Updates the spread and recomputes the amount if `fixing_rate` is already set.
     pub fn set_spread(&mut self, spread: f64) {
         self.spread = spread;
         // if fixing rate is set, update the cashflow
@@ -140,10 +166,13 @@ impl FloatingRateCoupon {
         self.fixing_rate
     }
 
+    /// Returns a reference to the internal `SimpleCashflow`.
     pub fn cashflow(&self) -> &SimpleCashflow {
         &self.cashflow
     }
 
+    /// Returns a mutable reference to the internal `SimpleCashflow`.
+    /// Use with care — mutating the amount directly will leave the coupon inconsistent.
     pub fn cashflow_mut(&mut self) -> &mut SimpleCashflow {
         &mut self.cashflow
     }
@@ -180,6 +209,8 @@ impl FloatingRateCoupon {
         self.cashflow.set_payment_currency(currency);
     }
 
+    /// Builds the `ForwardRateRequest` used by `FixingVisitor` to resolve the forward rate.
+    /// Requires `forecast_curve_id` to be set and `fixing_start_date < fixing_end_date`.
     pub fn fixing_request(&self) -> Result<ForwardRateRequest> {
         let forecast_curve_id = self.forecast_curve_id()?;
 
@@ -190,7 +221,7 @@ impl FloatingRateCoupon {
             "Fixing end date not set".to_string(),
         ))?;
 
-        if self.fixing_start_date()? >= self.fixing_end_date()? {
+        if fixing_start_date >= fixing_end_date {
             return Err(AtlasError::InvalidValueErr(format!(
                 "Fixing start date {} is after or equal to fixing end date {}",
                 fixing_start_date, fixing_end_date
@@ -232,12 +263,12 @@ impl InterestAccrual for FloatingRateCoupon {
 
     fn accrued_amount_map(&self) -> Result<BTreeMap<Date, f64>> {
         let delta = Period::new(1, TimeUnit::Days);
-        let mut start_date = self.accrual_start_date().unwrap();
-        let end_date = self.accrual_end_date().unwrap();
+        let mut start_date = self.accrual_start_date()?;
+        let end_date = self.accrual_end_date()?;
         let mut map = BTreeMap::new();
         map.insert(start_date, 0.0);
         while start_date < end_date {
-            let accrued = self.accrued_amount(start_date, start_date + delta).unwrap();
+            let accrued = self.accrued_amount(start_date, start_date + delta)?;
             let entry = map.entry(start_date + delta).or_insert(0.0);
             *entry += accrued;
             start_date = start_date + delta;
@@ -316,19 +347,19 @@ impl Registrable for FloatingRateCoupon {
     fn df_request(&self) -> Result<Option<DiscountFactorRequest>> {
         self.cashflow.df_request()
     }
-    
+
     fn fwd_request(&self) -> Result<Option<ForwardRateRequest>> {
         Ok(Some(self.fixing_request()?))
     }
-    
+
     fn fx_request(&self) -> Result<Option<ExchangeRateRequest>> {
         self.cashflow.fx_request()
     }
-    
+
     fn fx_fwd_request(&self) -> Result<Option<ExchangeRateRequest>> {
         self.cashflow.fx_fwd_request()
     }
-    
+
     fn fx_fixing_request(&self) -> Result<Option<ExchangeRateRequest>> {
         Ok(None)
     }
@@ -561,5 +592,170 @@ mod tests {
 
         assert!(!coupon.is_expired(Date::new(2023, 1, 10)));
         assert!(coupon.is_expired(Date::new(2023, 1, 12)));
+    }
+
+    #[test]
+    fn test_accrued_amount_err_without_fixing_rate() {
+        let rate_definition = RateDefinition::new(
+            DayCounter::Actual360,
+            Compounding::Simple,
+            Frequency::Annual,
+        );
+        let coupon = FloatingRateCoupon::new(
+            1000.0,
+            0.01,
+            Date::new(2023, 1, 1),
+            Date::new(2023, 6, 1),
+            Date::new(2023, 6, 1),
+            rate_definition,
+            Currency::USD,
+            Side::Receive,
+        );
+        // fixing_rate not set — must return Err
+        assert!(coupon
+            .accrued_amount(Date::new(2023, 1, 1), Date::new(2023, 3, 1))
+            .is_err());
+    }
+
+    #[test]
+    fn test_set_spread_recalculates_amount_when_fixing_rate_set() -> Result<()> {
+        let rate_definition = RateDefinition::new(
+            DayCounter::Actual360,
+            Compounding::Simple,
+            Frequency::Annual,
+        );
+        let mut coupon = FloatingRateCoupon::new(
+            10_000.0,
+            0.01,
+            Date::new(2023, 1, 1),
+            Date::new(2023, 7, 1),
+            Date::new(2023, 7, 1),
+            rate_definition,
+            Currency::USD,
+            Side::Receive,
+        );
+        coupon.set_fixing_rate(0.02);
+        let amount_before = coupon.amount()?;
+        coupon.set_spread(0.03); // higher spread → higher amount
+        let amount_after = coupon.amount()?;
+        assert!(
+            amount_after > amount_before,
+            "before={} after={}",
+            amount_before,
+            amount_after
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_fixing_request_builds_correct_request() -> Result<()> {
+        let rate_definition = RateDefinition::new(
+            DayCounter::Actual360,
+            Compounding::Simple,
+            Frequency::Annual,
+        );
+        let fix_start = Date::new(2023, 1, 1);
+        let fix_end = Date::new(2023, 7, 1);
+        let coupon = FloatingRateCoupon::new(
+            1000.0,
+            0.01,
+            fix_start,
+            fix_end,
+            fix_end,
+            rate_definition,
+            Currency::USD,
+            Side::Receive,
+        )
+        .with_forecast_curve_id(7);
+        let req = coupon.fixing_request()?;
+        assert_eq!(req.provider_id(), 7);
+        assert_eq!(req.start_date(), fix_start);
+        assert_eq!(req.end_date(), fix_end);
+        Ok(())
+    }
+
+    #[test]
+    fn test_fixing_request_fails_when_start_gte_end() {
+        let rate_definition = RateDefinition::new(
+            DayCounter::Actual360,
+            Compounding::Simple,
+            Frequency::Annual,
+        );
+        let date = Date::new(2023, 1, 1);
+        let mut coupon = FloatingRateCoupon::new(
+            1000.0,
+            0.01,
+            date,
+            date + Period::new(6, crate::time::enums::TimeUnit::Months),
+            date + Period::new(6, crate::time::enums::TimeUnit::Months),
+            rate_definition,
+            Currency::USD,
+            Side::Receive,
+        );
+        coupon.set_forecast_curve_id(1);
+        // set fixing dates so start == end
+        coupon.set_fixing_dates(date, date);
+        assert!(coupon.fixing_request().is_err());
+    }
+
+    #[test]
+    fn test_with_fixing_dates_builder_chains() -> Result<()> {
+        let rate_definition = RateDefinition::new(
+            DayCounter::Actual360,
+            Compounding::Simple,
+            Frequency::Annual,
+        );
+        let start = Date::new(2023, 1, 1);
+        let end = Date::new(2023, 7, 1);
+        let fix_start = Date::new(2023, 1, 3);
+        let fix_end = Date::new(2023, 7, 3);
+        let coupon = FloatingRateCoupon::new(
+            1000.0,
+            0.01,
+            start,
+            end,
+            end,
+            rate_definition,
+            Currency::USD,
+            Side::Receive,
+        )
+        .with_fixing_dates(fix_start, fix_end)
+        .with_forecast_curve_id(5);
+        assert_eq!(coupon.fixing_start_date()?, Some(fix_start));
+        assert_eq!(coupon.fixing_end_date()?, Some(fix_end));
+        assert_eq!(coupon.forecast_curve_id()?, 5);
+        Ok(())
+    }
+
+    #[test]
+    fn test_df_request_and_fwd_request() -> Result<()> {
+        let rate_definition = RateDefinition::new(
+            DayCounter::Actual360,
+            Compounding::Simple,
+            Frequency::Annual,
+        );
+        let start = Date::new(2023, 1, 1);
+        let end = Date::new(2023, 7, 1);
+        let coupon = FloatingRateCoupon::new(
+            1000.0,
+            0.01,
+            start,
+            end,
+            end,
+            rate_definition,
+            Currency::USD,
+            Side::Receive,
+        )
+        .with_discount_curve_id(3)
+        .with_forecast_curve_id(7);
+        // df_request uses discount curve
+        let df_req = coupon.df_request()?.unwrap();
+        assert_eq!(df_req.provider_id(), 3);
+        // fwd_request delegates to fixing_request
+        let fwd_req = coupon.fwd_request()?.unwrap();
+        assert_eq!(fwd_req.provider_id(), 7);
+        // fx_fixing_request is always None for floating coupons
+        assert!(coupon.fx_fixing_request()?.is_none());
+        Ok(())
     }
 }

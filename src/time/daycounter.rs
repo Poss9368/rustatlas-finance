@@ -12,6 +12,18 @@ use crate::{
 
 /// # DayCounter
 /// Day count convention enum.
+///
+/// Wraps all supported conventions and dispatches `day_count` / `year_fraction`
+/// to the corresponding implementation.
+///
+/// | Variant | Convention |
+/// |---|---|
+/// | `Actual360` | Actual/360 |
+/// | `Actual365` | Actual/365 Fixed |
+/// | `Thirty360` | 30/360 ISMA (Bond Basis) |
+/// | `Thirty360US` | 30/360 US (NASD) |
+/// | `ActualActual` | Actual/Actual (ISDA) |
+/// | `Business252` | Business/252 (Brazil calendar) |
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DayCounter {
     Actual360,

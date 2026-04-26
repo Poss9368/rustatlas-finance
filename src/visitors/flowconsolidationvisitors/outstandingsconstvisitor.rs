@@ -1,9 +1,11 @@
 use std::collections::BTreeMap;
 
-use super::{placementconstvisitor::get_placement_map, redemptionsconstvisitor::get_redemption_map};
+use super::{
+    placementconstvisitor::get_placement_map, redemptionsconstvisitor::get_redemption_map,
+};
 use crate::{
     cashflows::{cashflow::Cashflow, traits::Payable},
-    instruments::bonds::traits::InteresAccrualAtYieldRate,
+    instruments::bonds::traits::AmortizedCostAccrual,
     time::{date::Date, enums::TimeUnit, period::Period},
     utils::errors::Result,
     visitors::traits::{ConstVisit, HasCashflows},
@@ -180,7 +182,7 @@ impl CleanPriceMapConstVisitor {
     }
 }
 
-impl<T: InteresAccrualAtYieldRate> ConstVisit<&[T]> for CleanPriceMapConstVisitor {
+impl<T: AmortizedCostAccrual> ConstVisit<&[T]> for CleanPriceMapConstVisitor {
     type Output = Result<BTreeMap<Date, f64>>;
     fn visit(&self, inst: &&[T]) -> Self::Output {
         let map = get_clean_price_map(inst, self.eval_date)?;
@@ -191,7 +193,7 @@ impl<T: InteresAccrualAtYieldRate> ConstVisit<&[T]> for CleanPriceMapConstVisito
 /// ## get_clean_price_at_yield_rate
 /// Function to calculate the clean price for a given set of instruments, starting from a given evaluation date.
 /// The result is a map with the date as the key and the clean price as the value.
-pub fn get_clean_price_map<T: InteresAccrualAtYieldRate>(
+pub fn get_clean_price_map<T: AmortizedCostAccrual>(
     instruments: &[T],
     eval_date: Date,
 ) -> Result<BTreeMap<Date, f64>> {
@@ -237,7 +239,7 @@ impl DirtyPriceMapConstVisitor {
     }
 }
 
-impl<T: InteresAccrualAtYieldRate> ConstVisit<&[T]> for DirtyPriceMapConstVisitor {
+impl<T: AmortizedCostAccrual> ConstVisit<&[T]> for DirtyPriceMapConstVisitor {
     type Output = Result<BTreeMap<Date, f64>>;
     fn visit(&self, inst: &&[T]) -> Self::Output {
         let map = get_dirty_price_map(inst, self.eval_date)?;
@@ -248,7 +250,7 @@ impl<T: InteresAccrualAtYieldRate> ConstVisit<&[T]> for DirtyPriceMapConstVisito
 /// ## get_dirty_price_at_yield_rate
 /// Function to calculate the dirty price for a given set of instruments, starting from a given evaluation date.
 /// The result is a map with the date as the key and the dirty price as the value.
-pub fn get_dirty_price_map<T: InteresAccrualAtYieldRate>(
+pub fn get_dirty_price_map<T: AmortizedCostAccrual>(
     instruments: &[T],
     eval_date: Date,
 ) -> Result<BTreeMap<Date, f64>> {

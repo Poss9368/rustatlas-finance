@@ -1,15 +1,19 @@
 use crate::{
-    cashflows::{cashflow::Cashflow, traits::InterestAccrual}, instruments::bonds::traits::InteresAccrualAtYieldRate, time::{date::Date, enums::TimeUnit, period::Period}, utils::errors::Result, visitors::traits::{ConstVisit, HasCashflows}
+    cashflows::{cashflow::Cashflow, traits::InterestAccrual},
+    instruments::bonds::traits::AmortizedCostAccrual,
+    time::{date::Date, enums::TimeUnit, period::Period},
+    utils::errors::Result,
+    visitors::traits::{ConstVisit, HasCashflows},
 };
 use std::collections::BTreeMap;
 
 /// ## NotPayInterestMapConstVisitor
 /// Calculates interest not yet paid on an instrument at a given date.
-/// 
+///
 /// ## Parameters
-/// 
+///
 /// * `eval_date: Date` - The evaluation date.
-/// 
+///
 /// ## Output
 /// * `BTreeMap<Date, f64>` - A map with the date as the key and the not paid interest amount as the value.
 pub struct NotPayInterestMapConstVisitor {
@@ -18,9 +22,11 @@ pub struct NotPayInterestMapConstVisitor {
 
 impl NotPayInterestMapConstVisitor {
     pub fn new(eval_date: Date) -> Self {
-        NotPayInterestMapConstVisitor { eval_date: eval_date }
+        NotPayInterestMapConstVisitor {
+            eval_date: eval_date,
+        }
     }
-} 
+}
 
 impl<T: HasCashflows> ConstVisit<&[T]> for NotPayInterestMapConstVisitor {
     type Output = Result<BTreeMap<Date, f64>>;
@@ -35,45 +41,40 @@ impl<T: HasCashflows> ConstVisit<&[T]> for NotPayInterestMapConstVisitor {
 /// ## get_not_pay_interest_map
 /// Function to calculate the not paid interest amount for a given set of instruments.
 /// The result is a map with the date as the key and the not paid interest amount as the value.
-/// 
-pub fn get_not_pay_interest_map<T: HasCashflows>(
-    instruments: &[T],
-) -> Result<BTreeMap<Date, f64>> {
+///
+pub fn get_not_pay_interest_map<T: HasCashflows>(instruments: &[T]) -> Result<BTreeMap<Date, f64>> {
     let delta: Period = Period::new(1, TimeUnit::Days);
     let accrued_amount = instruments
         .iter()
         .map(|inst: &T| -> Result<BTreeMap<Date, f64>> {
             let mut local_map = BTreeMap::new();
-            inst.cashflows()
-            .try_for_each(|cf| -> Result<()> {
+            inst.cashflows().try_for_each(|cf| -> Result<()> {
                 match cf {
-                   Cashflow::FixedRateCoupon (coupon) => {
+                    Cashflow::FixedRateCoupon(coupon) => {
                         let star_accrual_date = cf.accrual_start_date()?;
-                        let end_accrual_date = cf.accrual_end_date()?; 
+                        let end_accrual_date = cf.accrual_end_date()?;
                         let mut start_date = star_accrual_date + delta;
                         while start_date < end_accrual_date {
-                            let accrued = coupon
-                               .accrued_amount(star_accrual_date, start_date)?;
+                            let accrued = coupon.accrued_amount(star_accrual_date, start_date)?;
                             let entry = local_map.entry(start_date + delta).or_insert(0.0);
                             *entry += accrued;
-                          
+
                             start_date = start_date + delta;
                         }
-                   }
-                   Cashflow::FloatingRateCoupon(coupon) => {
+                    }
+                    Cashflow::FloatingRateCoupon(coupon) => {
                         let star_accrual_date = cf.accrual_start_date()?;
-                        let end_accrual_date = cf.accrual_end_date()?; 
+                        let end_accrual_date = cf.accrual_end_date()?;
                         let mut start_date = star_accrual_date + delta;
                         while start_date < end_accrual_date {
-                            let accrued = coupon
-                               .accrued_amount(star_accrual_date, start_date)?;
+                            let accrued = coupon.accrued_amount(star_accrual_date, start_date)?;
                             let entry = local_map.entry(start_date + delta).or_insert(0.0);
                             *entry += accrued;
-                          
+
                             start_date = start_date + delta;
                         }
-                   }
-                   _ =>{}
+                    }
+                    _ => {}
                 }
                 Ok(())
             })?;
@@ -95,10 +96,10 @@ pub fn get_not_pay_interest_map<T: HasCashflows>(
 /// This visitor calculates the not paid interest for a given set of instruments, starting from a given evaluation date.
 /// The result is a map with the date as the key and the not paid interest amount as the value.
 /// It is used to calculate the not paid interest at the yield rate.
-/// 
+///
 /// Parameters
 /// * `eval_date: Date` - The evaluation date.
-/// 
+///
 /// Output
 /// * `BTreeMap<Date, f64>` - A map with the date as the key and the not paid interest amount as the value.
 pub struct NotPayInterestMapAtYieldRateConstVisitor {
@@ -107,11 +108,13 @@ pub struct NotPayInterestMapAtYieldRateConstVisitor {
 
 impl NotPayInterestMapAtYieldRateConstVisitor {
     pub fn new(eval_date: Date) -> Self {
-        NotPayInterestMapAtYieldRateConstVisitor { eval_date: eval_date }
+        NotPayInterestMapAtYieldRateConstVisitor {
+            eval_date: eval_date,
+        }
     }
 }
 
-impl<T: InteresAccrualAtYieldRate> ConstVisit<&[T]> for NotPayInterestMapAtYieldRateConstVisitor {
+impl<T: AmortizedCostAccrual> ConstVisit<&[T]> for NotPayInterestMapAtYieldRateConstVisitor {
     type Output = Result<BTreeMap<Date, f64>>;
     fn visit(&self, inst: &&[T]) -> Self::Output {
         let mut map = get_not_pay_interest_map_at_yield_rate(inst)?;
@@ -124,8 +127,8 @@ impl<T: InteresAccrualAtYieldRate> ConstVisit<&[T]> for NotPayInterestMapAtYield
 /// ## get_not_pay_interest_amount_at_yield_rate
 /// Function to calculate the not paid interest amount for a given set of instruments.
 /// The result is a map with the date as the key and the not paid interest amount as the value.
-/// 
-pub fn get_not_pay_interest_map_at_yield_rate<T: InteresAccrualAtYieldRate>(
+///
+pub fn get_not_pay_interest_map_at_yield_rate<T: AmortizedCostAccrual>(
     instruments: &[T],
 ) -> Result<BTreeMap<Date, f64>> {
     let delta: Period = Period::new(1, TimeUnit::Days);
@@ -137,11 +140,11 @@ pub fn get_not_pay_interest_map_at_yield_rate<T: InteresAccrualAtYieldRate>(
             let end_accrual_date = inst.accrual_end_date()?;
             while start_accrual_date < end_accrual_date {
                 let nop_pay_interest = inst.not_pay_interest(start_accrual_date)?;
-                let interest_cupon_amount = inst.interest_cupon_amount(start_accrual_date)?;
+                let interest_coupon_amount = inst.interest_coupon_amount(start_accrual_date)?;
                 start_accrual_date = start_accrual_date + delta;
                 let entry = local_map.entry(start_accrual_date).or_insert(0.0);
-                *entry += nop_pay_interest - interest_cupon_amount;
-            }       
+                *entry += nop_pay_interest - interest_coupon_amount;
+            }
             Ok(local_map)
         })
         .try_fold(BTreeMap::new(), |mut acc, x| -> Result<_> {
@@ -155,7 +158,6 @@ pub fn get_not_pay_interest_map_at_yield_rate<T: InteresAccrualAtYieldRate>(
 
     Ok(accrued_amount)
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -229,14 +231,62 @@ mod tests {
 
         let not_pay_interest = get_not_pay_interest_map(&vec_inst)?;
 
-        assert!((not_pay_interest.get(&Date::new(2024, 1, 3)).unwrap().clone() - 100.0 * ((1.0 + 0.02f64).powf(1.0 / 360.0) - 1.0)).abs() < 0.0000000000001);
-        assert!((not_pay_interest.get(&Date::new(2024, 1, 4)).unwrap().clone() - 100.0 * ((1.0 + 0.02f64).powf(2.0 / 360.0) - 1.0)).abs() < 0.0000000000001);
-        assert!((not_pay_interest.get(&Date::new(2024, 1, 5)).unwrap().clone() - 100.0 * ((1.0 + 0.02f64).powf(3.0 / 360.0) - 1.0)).abs() < 0.0000000000001);
+        assert!(
+            (not_pay_interest
+                .get(&Date::new(2024, 1, 3))
+                .unwrap()
+                .clone()
+                - 100.0 * ((1.0 + 0.02f64).powf(1.0 / 360.0) - 1.0))
+                .abs()
+                < 0.0000000000001
+        );
+        assert!(
+            (not_pay_interest
+                .get(&Date::new(2024, 1, 4))
+                .unwrap()
+                .clone()
+                - 100.0 * ((1.0 + 0.02f64).powf(2.0 / 360.0) - 1.0))
+                .abs()
+                < 0.0000000000001
+        );
+        assert!(
+            (not_pay_interest
+                .get(&Date::new(2024, 1, 5))
+                .unwrap()
+                .clone()
+                - 100.0 * ((1.0 + 0.02f64).powf(3.0 / 360.0) - 1.0))
+                .abs()
+                < 0.0000000000001
+        );
 
-        assert!((not_pay_interest.get(&Date::new(2024, 7, 3)).unwrap().clone() - 100.0 * ((1.0 + 0.02f64).powf(1.0 / 360.0) - 1.0)).abs() < 0.0000000000001);
-        assert!((not_pay_interest.get(&Date::new(2024, 7, 4)).unwrap().clone() - 100.0 * ((1.0 + 0.02f64).powf(2.0 / 360.0) - 1.0)).abs() < 0.0000000000001);
-        assert!((not_pay_interest.get(&Date::new(2024, 7, 5)).unwrap().clone() - 100.0 * ((1.0 + 0.02f64).powf(3.0 / 360.0) - 1.0)).abs() < 0.0000000000001);
-    
+        assert!(
+            (not_pay_interest
+                .get(&Date::new(2024, 7, 3))
+                .unwrap()
+                .clone()
+                - 100.0 * ((1.0 + 0.02f64).powf(1.0 / 360.0) - 1.0))
+                .abs()
+                < 0.0000000000001
+        );
+        assert!(
+            (not_pay_interest
+                .get(&Date::new(2024, 7, 4))
+                .unwrap()
+                .clone()
+                - 100.0 * ((1.0 + 0.02f64).powf(2.0 / 360.0) - 1.0))
+                .abs()
+                < 0.0000000000001
+        );
+        assert!(
+            (not_pay_interest
+                .get(&Date::new(2024, 7, 5))
+                .unwrap()
+                .clone()
+                - 100.0 * ((1.0 + 0.02f64).powf(3.0 / 360.0) - 1.0))
+                .abs()
+                < 0.0000000000001
+        );
+
         Ok(())
     }
 

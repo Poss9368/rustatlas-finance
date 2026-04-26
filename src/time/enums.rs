@@ -6,8 +6,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::utils::errors::{AtlasError, Result};
 
-/// # Frequency
-/// Enum representing a financial frequency.
+/// Frequency of coupon payments or cash flows.
+///
+/// The integer discriminant equals the number of periods per year
+/// (e.g. `Monthly = 12`, `Semiannual = 2`). `NoFrequency` and `OtherFrequency`
+/// are sentinel values.
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone, Copy, PartialOrd, Ord, Hash)]
 pub enum Frequency {
     NoFrequency = -1,
@@ -77,8 +80,7 @@ impl Display for Frequency {
     }
 }
 
-/// # TimeUnit
-/// Enum representing a time unit.
+/// Calendar time unit used in `Period`.
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone, Copy, PartialOrd, Ord, Hash)]
 pub enum TimeUnit {
     Days,
@@ -121,8 +123,7 @@ impl Display for TimeUnit {
     }
 }
 
-/// # Month
-/// Enum representing a month.
+/// Calendar month, January = 1 … December = 12.
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone, Copy, PartialOrd, Ord)]
 pub enum Month {
     January = 1,
@@ -180,8 +181,10 @@ impl From<Month> for String {
     }
 }
 
-/// # IMMMonth
-/// Enum representing an IMM month.
+/// IMM month letter codes as used in futures contract identifiers.
+///
+/// Maps each calendar month to its single-letter IMM code
+/// (e.g. `H` = March, `M` = June, `U` = September, `Z` = December).
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone, Copy, PartialOrd, Ord)]
 pub enum IMMMonth {
     F = 1,
@@ -198,8 +201,7 @@ pub enum IMMMonth {
     Z = 12,
 }
 
-/// # DateGenerationRule
-/// Enum representing a date generation rule.
+/// Rule controlling how intermediate dates are generated in a `Schedule`.
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone, Copy, Hash)]
 pub enum DateGenerationRule {
     Backward,
@@ -254,20 +256,17 @@ impl From<DateGenerationRule> for String {
     }
 }
 
-/// # BusinessDayConvention
-/// Enum representing a business day convention. Business day conventions are used to
-/// adjust a date in case it is not a business day.
+/// Convention for adjusting a non-business date to the nearest business day.
 ///
-/// ## Convention
-/// * Following - Choose the first business day after the given holiday.
-/// * ModifiedFollowing - Choose the first business day after the given holiday unless
-/// it belongs to a different month, in which case choose the first business day before the given holiday.
-/// * Preceding - Choose the first business day before the given holiday.
-/// * ModifiedPreceding - Choose the first business day before the given holiday unless
-/// it belongs to a different month, in which case choose the first business day after the given holiday.
-/// * Unadjusted - Do not adjust.
-/// * HalfMonthModifiedFollowing - Choose the first business day after the given holiday
-/// unless that day falls in the first half of the month, in which case choose the first business day before the given holiday.
+/// | Variant | Rule |
+/// |---|---|
+/// | `Following` | First business day **after** the given date. |
+/// | `ModifiedFollowing` | Following, unless it crosses a month boundary → Preceding. |
+/// | `Preceding` | First business day **before** the given date. |
+/// | `ModifiedPreceding` | Preceding, unless it crosses a month boundary → Following. |
+/// | `Unadjusted` | No adjustment. |
+/// | `HalfMonthModifiedFollowing` | ModifiedFollowing, but also rolls back if it crosses the 15th. |
+/// | `Nearest` | Nearest business day (ties go forward). |
 #[derive(Debug, PartialEq, Eq, Clone, Copy, Deserialize, Serialize, Hash)]
 pub enum BusinessDayConvention {
     Following,
@@ -315,8 +314,7 @@ impl From<BusinessDayConvention> for String {
     }
 }
 
-/// # Weekday
-/// Enum representing a weekday.
+/// Day of the week, Sunday = 1 … Saturday = 7.
 #[derive(Debug, PartialEq, Eq, Clone, Copy, PartialOrd, Ord)]
 pub enum Weekday {
     Sunday = 1,

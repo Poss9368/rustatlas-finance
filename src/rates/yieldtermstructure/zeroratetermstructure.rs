@@ -8,7 +8,10 @@ use crate::{
         traits::{HasReferenceDate, YieldProvider},
     },
     time::{
-        date::Date, daycounter::DayCounter, enums::{Frequency, TimeUnit}, period::Period
+        date::Date,
+        daycounter::DayCounter,
+        enums::{Frequency, TimeUnit},
+        period::Period,
     },
     utils::errors::{AtlasError, Result},
 };
@@ -16,18 +19,29 @@ use crate::{
 use super::traits::{AdvanceTermStructureInTime, YieldTermStructureTrait};
 
 /// # ZeroRateTermStructure
-/// It is a yield term structure that is based on zero rates.
+/// A yield term structure built from a grid of `(date, zero_rate)` pairs.
 ///
-/// ## Parameters
-/// * `reference_date` - Reference date for the term structure.
-/// * `dates` - Dates for the term structure.
-/// * `rates` - Rates for the term structure.
-/// * `rate_definition` - Rate definition for the term structure.
-/// * `interpolator` - Interpolator for the term structure.
-/// * `enable_extrapolation` - Enable extrapolation for the term structure.
+/// ## Construction
+/// - `reference_date` is the anchor date; `year_fractions` are computed once at
+///   construction time from `reference_date` using the provided `day_counter`.
+/// - Dates are sorted automatically on construction.
+/// - `dates` must not be empty and must have the same length as `rates`.
 ///
-/// ## Forward Rate
-/// The forward rate is calculated a the Forward Rate between two dates (FRA)
+/// ## Discount factor
+/// `discount_factor(T)` interpolates the zero rate at `yf(init_reference_date, T)`,
+/// converts it to a DF via the compounding convention, then divides by `df_t0`:
+///
+/// ```text
+/// P(reference_date, T) = P(init_reference_date, T) / P(init_reference_date, reference_date)
+/// ```
+///
+/// This means the original grid is **never modified** on advance — only `df_t0` and
+/// `reference_date` change, so chained advances do not accumulate interpolation error.
+///
+/// ## Advancing in time
+/// `advance_to_period` / `advance_to_date` create a new structure that shares the same
+/// pillar grid but carries updated `df_t0` and `reference_date`. Chained advances
+/// `t0 → t1 → t2` produce the same result as a single `t0 → t2` advance.
 ///
 /// # Example
 /// ```
@@ -40,7 +54,6 @@ use super::traits::{AdvanceTermStructureInTime, YieldTermStructureTrait};
 ///    Date::new(2021, 10, 1),
 ///    Date::new(2022, 1, 1),
 /// ];
-///
 /// let rates = vec![0.0, 0.01, 0.02, 0.03, 0.04];
 /// let rate_definition = RateDefinition::default();
 /// let interpolator = Interpolator::Linear;
@@ -52,12 +65,14 @@ use super::traits::{AdvanceTermStructureInTime, YieldTermStructureTrait};
 #[derive(Clone)]
 pub struct ZeroRateTermStructure {
     reference_date: Date,
-    dates: Vec<Date>,
-    year_fractions: Vec<f64>,
-    rates: Vec<f64>,
+    init_reference_date: Date,
+    dates: Arc<[Date]>,
+    year_fractions: Arc<[f64]>,
+    rates: Arc<[f64]>,
     rate_definition: RateDefinition,
     interpolator: Interpolator,
     enable_extrapolation: bool,
+    df_t0: f64,
 }
 
 impl ZeroRateTermStructure {
@@ -69,20 +84,21 @@ impl ZeroRateTermStructure {
         interpolator: Interpolator,
         enable_extrapolation: bool,
     ) -> Result<ZeroRateTermStructure> {
-        // check if dates and rates have the same size
+        if dates.is_empty() {
+            return Err(AtlasError::InvalidValueErr(
+                "Dates must not be empty".to_string(),
+            ));
+        }
         if dates.len() != rates.len() {
             return Err(AtlasError::InvalidValueErr(
                 "Dates and rates need to have the same size".to_string(),
             ));
         }
 
-        ///////// Revisar si esto es necesario
-        //// year_fractions[0] needs to be 0.0
-        //if dates[0] != reference_date {
-        //    return Err(AtlasError::InvalidValueErr(
-        //        "First date needs to be equal to reference date".to_string(),
-        //    ));
-        //}
+        // sort dates and rates together
+        let mut zipped: Vec<(Date, f64)> = dates.into_iter().zip(rates).collect();
+        zipped.sort_by_key(|(d, _)| *d);
+        let (dates, rates): (Vec<Date>, Vec<f64>) = zipped.into_iter().unzip();
 
         let year_fractions: Vec<f64> = dates
             .iter()
@@ -95,64 +111,98 @@ impl ZeroRateTermStructure {
 
         Ok(ZeroRateTermStructure {
             reference_date,
-            dates,
-            year_fractions,
-            rates,
+            init_reference_date: reference_date,
+            dates: dates.into(),
+            year_fractions: year_fractions.into(),
+            rates: rates.into(),
             rate_definition,
             interpolator,
             enable_extrapolation,
+            df_t0: 1.0,
         })
     }
 
-    pub fn dates(&self) -> &Vec<Date> {
-        return &self.dates;
+    pub fn dates(&self) -> &[Date] {
+        &self.dates
     }
 
-    pub fn rates(&self) -> &Vec<f64> {
-        return &self.rates;
+    pub fn rates(&self) -> &[f64] {
+        &self.rates
     }
 
     pub fn rate_definition(&self) -> RateDefinition {
-        return self.rate_definition;
+        self.rate_definition
     }
 
     pub fn enable_extrapolation(&self) -> bool {
-        return self.enable_extrapolation;
+        self.enable_extrapolation
     }
 
     pub fn interpolator(&self) -> Interpolator {
-        return self.interpolator;
+        self.interpolator
+    }
+
+    fn df_t0(&self) -> f64 {
+        self.df_t0
+    }
+
+    fn init_reference_date(&self) -> Date {
+        self.init_reference_date
+    }
+
+    /// Computes P(init_reference_date, date) directly from the original grid,
+    /// bypassing the df_t0 normalisation.
+    fn raw_df_at(&self, date: Date) -> Result<f64> {
+        let yf = self
+            .rate_definition
+            .day_counter()
+            .year_fraction(self.init_reference_date, date);
+        let rate = self.interpolator.interpolate(
+            yf,
+            &self.year_fractions,
+            &self.rates,
+            self.enable_extrapolation,
+        )?;
+        let ir = InterestRate::from_rate_definition(rate, self.rate_definition);
+        Ok(1.0 / ir.compound_factor_from_yf(yf))
     }
 }
 
 impl HasReferenceDate for ZeroRateTermStructure {
     fn reference_date(&self) -> Date {
-        return self.reference_date;
+        self.reference_date
     }
 }
 
 impl YieldProvider for ZeroRateTermStructure {
     fn discount_factor(&self, date: Date) -> Result<f64> {
-        let year_fraction = self
-            .rate_definition()
+        if date < self.reference_date {
+            return Err(AtlasError::InvalidValueErr(format!(
+                "Date {:?} is before reference date {:?}",
+                date, self.reference_date
+            )));
+        }
+        if date == self.reference_date {
+            return Ok(1.0);
+        }
+        let yf = self
+            .rate_definition
             .day_counter()
-            .year_fraction(self.reference_date(), date);
-
+            .year_fraction(self.init_reference_date(), date);
         let rate = self.interpolator.interpolate(
-            year_fraction,
+            yf,
             &self.year_fractions,
             &self.rates,
             self.enable_extrapolation,
         )?;
-        let rt = InterestRate::from_rate_definition(rate, self.rate_definition());
-        let compound = rt.compound_factor_from_yf(year_fraction);
-        return Ok(1.0 / compound);
+        let ir = InterestRate::from_rate_definition(rate, self.rate_definition);
+        Ok(1.0 / ir.compound_factor_from_yf(yf) / self.df_t0())
     }
 
     fn discount_factor_between_dates(&self, start_date: Date, end_date: Date) -> Result<f64> {
         let df_start = self.discount_factor(start_date)?;
         let df_end = self.discount_factor(end_date)?;
-        return Ok(df_end / df_start);
+        Ok(df_end / df_start)
     }
 
     fn forward_rate(
@@ -166,67 +216,50 @@ impl YieldProvider for ZeroRateTermStructure {
         let comp_factor = 1.0 / self.discount_factor_between_dates(start_date, end_date)?;
         let rate_definition = RateDefinition::new(day_counter, comp, freq);
         let yf = day_counter.year_fraction(start_date, end_date);
-        return Ok(rate_definition.implied_rate(comp_factor, yf)?.rate())
+        Ok(rate_definition.implied_rate(comp_factor, yf)?.rate())
     }
 }
 
 /// # AdvanceTermStructureInTime for ZeroRateTermStructure
 impl AdvanceTermStructureInTime for ZeroRateTermStructure {
     fn advance_to_period(&self, period: Period) -> Result<Arc<dyn YieldTermStructureTrait>> {
-        let new_reference_date = self.reference_date() + period;
-        let new_dates: Vec<Date> = self
-            .dates()
-            .iter()
-            .filter_map(|x| {
-                if x > &new_reference_date {
-                    Some(x.clone())
-                } else {
-                    None
-                }
-            })
-            .collect();
-
-        let new_rates: Vec<f64> = new_dates
-            .iter()
-            .map(|x| -> Result<f64> {
-                let fwr = self.forward_rate(
-                    new_reference_date,
-                    *x,
-                    self.rate_definition().compounding(),
-                    self.rate_definition().frequency(),
-                    self.rate_definition().day_counter(),
-                )?;
-                Ok(fwr)
-            })
-            .collect::<Result<Vec<f64>>>()?;
-
-        Ok(Arc::new(ZeroRateTermStructure::new(
-            new_reference_date,
-            new_dates,
-            new_rates,
-            self.rate_definition(),
-            self.interpolator(),
-            self.enable_extrapolation(),
-        )?))
+        if period.length() < 0 {
+            return Err(AtlasError::InvalidValueErr(format!(
+                "Period length must be non-negative, got {}",
+                period.length()
+            )));
+        }
+        let new_reference_date = self.reference_date + period;
+        // Compute P(init_reference_date, new_reference_date) directly from the original grid.
+        let new_df_t0 = self.raw_df_at(new_reference_date)?;
+        Ok(Arc::new(ZeroRateTermStructure {
+            reference_date: new_reference_date,
+            init_reference_date: self.init_reference_date,
+            dates: Arc::clone(&self.dates),
+            year_fractions: Arc::clone(&self.year_fractions),
+            rates: Arc::clone(&self.rates),
+            rate_definition: self.rate_definition,
+            interpolator: self.interpolator,
+            enable_extrapolation: self.enable_extrapolation,
+            df_t0: new_df_t0,
+        }))
     }
 
     fn advance_to_date(&self, date: Date) -> Result<Arc<dyn YieldTermStructureTrait>> {
-        let days = (date - self.reference_date()) as i32;
-        if days < 0 {
+        if date < self.reference_date {
             return Err(AtlasError::InvalidValueErr(format!(
                 "Date {:?} is before reference date {:?}",
-                date,
-                self.reference_date()
+                date, self.reference_date
             )));
         }
-        let period = Period::new(days, TimeUnit::Days);
-        return self.advance_to_period(period);
+        let days = (date - self.reference_date) as i32;
+        self.advance_to_period(Period::new(days, TimeUnit::Days))
     }
 }
 
 impl YieldTermStructureTrait for ZeroRateTermStructure {
     fn pillar_dates(&self) -> Option<Vec<Date>> {
-        Some(self.dates.clone())
+        Some(self.dates.to_vec())
     }
 }
 
@@ -288,8 +321,12 @@ mod tests {
         ];
         let rates = vec![0.0, 0.01, 0.02, 0.03, 0.04];
 
-        // actual/365 
-        let rate_definition = RateDefinition::new(DayCounter::Actual365, Compounding::Simple, Frequency::Annual);
+        // actual/365
+        let rate_definition = RateDefinition::new(
+            DayCounter::Actual365,
+            Compounding::Simple,
+            Frequency::Annual,
+        );
 
         let zero_rate_curve = ZeroRateTermStructure::new(
             reference_date,
@@ -301,10 +338,19 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(zero_rate_curve.discount_factor(Date::new(2022, 1, 1)).unwrap(), 1.0/(1.0 + 0.04 * 365.0/365.0));
+        assert_eq!(
+            zero_rate_curve
+                .discount_factor(Date::new(2022, 1, 1))
+                .unwrap(),
+            1.0 / (1.0 + 0.04 * 365.0 / 365.0)
+        );
 
-        // actual/365 
-        let rate_definition = RateDefinition::new(DayCounter::Actual360, Compounding::Simple, Frequency::Annual);
+        // actual/365
+        let rate_definition = RateDefinition::new(
+            DayCounter::Actual360,
+            Compounding::Simple,
+            Frequency::Annual,
+        );
 
         let zero_rate_curve = ZeroRateTermStructure::new(
             reference_date,
@@ -316,7 +362,12 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(zero_rate_curve.discount_factor(Date::new(2022, 1, 1)).unwrap(), 1.0/(1.0 + 0.04 * 365.0/360.0));
+        assert_eq!(
+            zero_rate_curve
+                .discount_factor(Date::new(2022, 1, 1))
+                .unwrap(),
+            1.0 / (1.0 + 0.04 * 365.0 / 360.0)
+        );
     }
 
     #[test]
@@ -331,8 +382,12 @@ mod tests {
         ];
         let rates = vec![0.0, 0.01, 0.02, 0.03, 0.04];
 
-        // actual/365 
-        let rate_definition = RateDefinition::new(DayCounter::Actual365, Compounding::Compounded, Frequency::Annual);
+        // actual/365
+        let rate_definition = RateDefinition::new(
+            DayCounter::Actual365,
+            Compounding::Compounded,
+            Frequency::Annual,
+        );
 
         let zero_rate_curve = ZeroRateTermStructure::new(
             reference_date,
@@ -344,10 +399,19 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(zero_rate_curve.discount_factor(Date::new(2022, 1, 1)).unwrap(), 1.0/(1.0 + 0.04_f64).powf(365.0/365.0));
+        assert_eq!(
+            zero_rate_curve
+                .discount_factor(Date::new(2022, 1, 1))
+                .unwrap(),
+            1.0 / (1.0 + 0.04_f64).powf(365.0 / 365.0)
+        );
 
-        // actual/365 
-        let rate_definition = RateDefinition::new(DayCounter::Actual360, Compounding::Compounded, Frequency::Annual);
+        // actual/365
+        let rate_definition = RateDefinition::new(
+            DayCounter::Actual360,
+            Compounding::Compounded,
+            Frequency::Annual,
+        );
 
         let zero_rate_curve = ZeroRateTermStructure::new(
             reference_date,
@@ -359,7 +423,12 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(zero_rate_curve.discount_factor(Date::new(2022, 1, 1)).unwrap(), 1.0/(1.0 + 0.04_f64).powf(365.0/360.0));
+        assert_eq!(
+            zero_rate_curve
+                .discount_factor(Date::new(2022, 1, 1))
+                .unwrap(),
+            1.0 / (1.0 + 0.04_f64).powf(365.0 / 360.0)
+        );
     }
 
     #[test]
@@ -393,8 +462,7 @@ mod tests {
             rate_definition.day_counter(),
         );
 
-        println!("fr: {:?}", fr);
-        assert!(fr.unwrap() - 0.02972519115024655 < 0.000000001);
+        assert!((fr.unwrap() - 0.02972519115024655).abs() < 1e-10);
     }
 
     #[test]
@@ -494,6 +562,108 @@ mod tests {
 
         assert!((fr1 - fr2).abs() < 0.000001);
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_empty_dates_fails() {
+        let result = ZeroRateTermStructure::new(
+            Date::new(2021, 1, 1),
+            vec![],
+            vec![],
+            RateDefinition::default(),
+            Interpolator::Linear,
+            true,
+        );
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_unsorted_dates_are_sorted() -> Result<()> {
+        let reference_date = Date::new(2021, 1, 1);
+        let dates = vec![
+            Date::new(2022, 1, 1),
+            Date::new(2021, 1, 1), // out of order
+            Date::new(2023, 1, 1),
+        ];
+        let rates = vec![0.02, 0.0, 0.03];
+        let ts = ZeroRateTermStructure::new(
+            reference_date,
+            dates,
+            rates,
+            RateDefinition::new(
+                DayCounter::Actual365,
+                Compounding::Compounded,
+                Frequency::Annual,
+            ),
+            Interpolator::Linear,
+            true,
+        )?;
+        assert_eq!(ts.dates()[0], Date::new(2021, 1, 1));
+        assert_eq!(ts.rates()[0], 0.0);
+        assert_eq!(ts.dates()[1], Date::new(2022, 1, 1));
+        assert_eq!(ts.rates()[1], 0.02);
+        Ok(())
+    }
+
+    #[test]
+    fn test_advance_negative_period_fails() {
+        let reference_date = Date::new(2021, 1, 1);
+        let ts = ZeroRateTermStructure::new(
+            reference_date,
+            vec![Date::new(2021, 1, 1), Date::new(2022, 1, 1)],
+            vec![0.0, 0.02],
+            RateDefinition::default(),
+            Interpolator::Linear,
+            true,
+        )
+        .unwrap();
+        assert!(ts
+            .advance_to_period(Period::new(-1, TimeUnit::Days))
+            .is_err());
+    }
+
+    #[test]
+    fn test_double_advance_no_error_accumulation() -> Result<()> {
+        let reference_date = Date::new(2021, 1, 1);
+        let dates = vec![
+            Date::new(2021, 1, 1),
+            Date::new(2022, 1, 1),
+            Date::new(2023, 1, 1),
+            Date::new(2024, 1, 1),
+            Date::new(2025, 1, 1),
+        ];
+        let rates = vec![0.0, 0.01, 0.02, 0.03, 0.04];
+        let rate_definition = RateDefinition::new(
+            DayCounter::Actual365,
+            Compounding::Compounded,
+            Frequency::Annual,
+        );
+        let ts = ZeroRateTermStructure::new(
+            reference_date,
+            dates,
+            rates,
+            rate_definition,
+            Interpolator::Linear,
+            true,
+        )?;
+
+        let t1 = Date::new(2021, 6, 1);
+        let t2 = Date::new(2022, 6, 1);
+        let big_t = Date::new(2024, 1, 1);
+
+        let df_direct = ts.advance_to_date(t2)?.discount_factor(big_t)?;
+        let df_chained = ts
+            .advance_to_date(t1)?
+            .advance_to_date(t2)?
+            .discount_factor(big_t)?;
+
+        assert!(
+            (df_direct - df_chained).abs() < 1e-12,
+            "direct={} chained={}",
+            df_direct,
+            df_chained
+        );
         Ok(())
     }
 }

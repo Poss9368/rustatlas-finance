@@ -200,6 +200,10 @@ impl<'de> Deserialize<'de> for Date {
 }
 
 impl Date {
+    /// Creates a new `Date` from year, month, and day components.
+    ///
+    /// # Panics
+    /// Panics if the combination is not a valid calendar date.
     pub fn new(year: i32, month: u32, day: u32) -> Date {
         let base_date = NaiveDate::from_ymd_opt(year, month, day);
         match base_date {
@@ -208,64 +212,79 @@ impl Date {
         }
     }
 
+    /// Parses a `Date` from a string using the given `strftime`-style format.
     pub fn from_str(date: &str, fmt: &str) -> Result<Date> {
         let base_date = NaiveDate::parse_from_str(date, fmt)?;
         Ok(Date::from(base_date))
     }
 
+    /// Formats the date as a string using the given `strftime`-style format.
     pub fn to_str(&self, fmt: &str) -> String {
         self.base_date.format(fmt).to_string()
     }
 
+    /// Returns the underlying `NaiveDate`.
     pub fn base_date(&self) -> NaiveDate {
         self.base_date
     }
 
+    /// Returns the day component (1–31).
     pub fn day(&self) -> u32 {
         self.base_date.day()
     }
 
+    /// Returns the month component (1–12).
     pub fn month(&self) -> u32 {
         self.base_date.month()
     }
 
+    /// Returns the year component.
     pub fn year(&self) -> i32 {
         self.base_date.year()
     }
 
+    /// Returns the number of days in the month of this date.
     pub fn days_in_month(&self) -> i32 {
         self.base_date.days_in_month()
     }
 
+    /// Returns the day-of-year (1 = Jan 1).
     pub fn day_of_year(&self) -> i32 {
         self.base_date.day_of_year()
     }
 
+    /// Returns `true` if the year of this date is a leap year.
     pub fn date_has_leap_year(&self) -> bool {
         self.base_date.date_has_leap_year()
     }
 
+    /// Returns `true` if `year` is a leap year.
     pub fn is_leap_year(year: i32) -> bool {
         return year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
     }
 
+    /// Advances the date by `n` units of `units`.
     pub fn advance(&self, n: i32, units: TimeUnit) -> Date {
         let base_date = self.base_date.advance(n, units);
         Date::from(base_date)
     }
 
+    /// Adds a `Period` to this date.
     pub fn add_period(&self, period: Period) -> Date {
         let base_date = self.base_date + period;
         Date::from(base_date)
     }
 
-    // testing needed
+    /// Returns the last calendar day of the month containing `date`.
     pub fn end_of_month(date: Date) -> Date {
         let base_date = NaiveDate::end_of_month(date.base_date);
         Date::from(base_date)
     }
 
-    // testing needed
+    /// Returns the `n`-th occurrence of `day_of_week` in `(month, year)`.
+    ///
+    /// For example, `nth_weekday(3, Weekday::Wednesday, 9, 2023)` returns the
+    /// third Wednesday of September 2023.
     pub fn nth_weekday(n: i32, day_of_week: Weekday, month: u32, year: i32) -> Date {
         let base_date = Date::new(year, month, 1);
         let first = base_date.weekday();
@@ -275,12 +294,13 @@ impl Date {
         Date::from(base_date)
     }
 
-    // testing needed
+    /// Returns the first occurrence of `weekday` on or after `date`.
     pub fn next_weekday(date: Date, weekday: Weekday) -> Date {
         let wd = date.weekday();
         return date + ((if wd > weekday { 7 } else { 0 }) - wd + weekday) as i64;
     }
 
+    /// Returns the weekday of this date.
     pub fn weekday(&self) -> Weekday {
         match self.base_date.weekday() {
             chrono::Weekday::Mon => Weekday::Monday,
@@ -293,6 +313,7 @@ impl Date {
         }
     }
 
+    /// Returns a sentinel "empty" date (`NaiveDate::MIN`), used as a null value.
     pub fn empty() -> Date {
         //min
         Date::from(NaiveDate::MIN)

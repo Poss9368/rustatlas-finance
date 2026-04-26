@@ -17,7 +17,7 @@ use crate::{
     visitors::traits::HasCashflows,
 };
 
-use super::traits::InteresAccrualAtYieldRate;
+use super::traits::{AmortizedCostAccrual, HasYieldRate};
 
 /// # FixedRateBond
 /// A fixed rate instrument.
@@ -133,7 +133,6 @@ impl FixedRateBond {
         self.discount_curve_id = Some(discount_curve_id);
         self.mut_cashflows()
             .for_each(|cf| cf.set_discount_curve_id(discount_curve_id));
-
     }
 
     pub fn set_rate(&mut self, rate: InterestRate) {
@@ -196,17 +195,16 @@ impl HasCashflows for FixedRateBond {
     }
 }
 
-impl InteresAccrualAtYieldRate for FixedRateBond {
+impl HasYieldRate for FixedRateBond {
     fn yield_rate(&self) -> Option<InterestRate> {
         self.yield_rate
     }
     fn purchase_date(&self) -> Date {
-        match self.purchase_date {
-            Some(date) => date,
-            None => self.start_date,
-        }
+        self.purchase_date.unwrap_or(self.start_date)
     }
 }
+
+impl AmortizedCostAccrual for FixedRateBond {}
 
 /// # Display
 /// Implement the display for FixedRateBond.
@@ -246,11 +244,14 @@ impl Display for FixedRateBond {
 #[cfg(test)]
 mod tests {
     use crate::{
-        cashflows::{cashflow::Cashflow, side::Side, traits::Payable},
-        core::traits::HasDiscountCurveId,
+        cashflows::{
+            cashflow::Cashflow,
+            side::Side,
+            traits::{HasDiscountCurveId, Payable},
+        },
         currencies::enums::Currency,
         instruments::{
-            bonds::traits::InteresAccrualAtYieldRate,
+            bonds::traits::{AmortizedCostAccrual, HasYieldRate},
             constructors::makefixedratebond::MakeFixedRateBond,
         },
         rates::{enums::Compounding, interestrate::InterestRate},

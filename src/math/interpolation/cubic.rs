@@ -77,8 +77,8 @@ impl CubicInterpolator {
 impl Interpolate for CubicInterpolator {
     fn interpolate(
         x: f64,
-        x_: &Vec<f64>,
-        y_: &Vec<f64>,
+        x_: &[f64],
+        y_: &[f64],
         enable_extrapolation: bool,
     ) -> Result<f64> {
         if x_.len() < 3 {

@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     core::{
         meta::{DiscountFactorRequest, ExchangeRateRequest, ForwardRateRequest},
-        traits::{HasCurrency, HasDiscountCurveId, HasForecastCurveId, Registrable},
+        traits::HasCurrency,
     },
     currencies::{
         enums::Currency,
@@ -15,20 +15,40 @@ use crate::{
 
 use super::{
     side::Side,
-    traits::{Expires, Payable, Scalable},
+    traits::{Expires, HasDiscountCurveId, HasForecastCurveId, Payable, Registrable, Scalable},
 };
 
 /// # SimpleCashflow
-/// A simple cashflow that is payable at a given date.
+/// A single payment cashflow — the atomic building block of all instruments.
 ///
-/// ## Example
+/// Represents either a disbursement (outflow) or a redemption (inflow) at a
+/// specific date. It does **not** carry accrual logic — use `FixedRateCoupon`
+/// or `FloatingRateCoupon` for interest-bearing cashflows.
+///
+/// ## Construction
+/// Use `new` followed by optional `with_*` builder methods:
 /// ```
 /// use rustatlas::prelude::*;
 /// let payment_date = Date::new(2020, 1, 1);
-/// let cashflow = SimpleCashflow::new(payment_date, Currency::USD, Side::Receive).with_amount(100.0);
+/// let cashflow = SimpleCashflow::new(payment_date, Currency::USD, Side::Receive)
+///     .with_amount(100.0)
+///     .with_payment_currency(Currency::EUR);
 /// assert_eq!(cashflow.side(), Side::Receive);
 /// assert_eq!(cashflow.payment_date(), payment_date);
 /// ```
+///
+/// ## `with_*` vs `set_*`
+/// - `with_*` — builder methods: consume `self` and return `Self`.
+///   Use during construction to chain calls fluently.
+/// - `set_*` — mutating methods: take `&mut self` and return `()`.
+///   Use after construction to update individual fields.
+///
+/// ## FX conversion
+/// When `payment_currency` differs from `currency`, the cashflow requires an
+/// FX rate to settle. Use `with_exchange_fixing_method` (or the convenience
+/// shortcut `with_exchange_fixing_date`) to specify how the rate is determined.
+/// `with_exchange_fixing_date(d)` is equivalent to
+/// `with_exchange_fixing_method(ExchangeGenerationMethod::SingleDate(d))`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SimpleCashflow {
     payment_date: Date,
@@ -55,26 +75,32 @@ impl SimpleCashflow {
         }
     }
 
+    /// Sets the payment amount. Builder variant of `set_amount`.
     pub fn with_amount(mut self, amount: f64) -> SimpleCashflow {
         self.amount = Some(amount);
         self
     }
 
+    /// Sets the discount curve id. Builder variant of `set_discount_curve_id`.
     pub fn with_discount_curve_id(mut self, discount_curve_id: usize) -> SimpleCashflow {
         self.discount_curve_id = Some(discount_curve_id);
         self
     }
 
+    /// Sets the registry id. Builder variant of `set_id`.
     pub fn with_id(mut self, registry_id: usize) -> SimpleCashflow {
         self.id = Some(registry_id);
         self
     }
 
+    /// Sets the payment currency. Builder variant of `set_payment_currency`.
+    /// When set, the cashflow will be settled in this currency instead of `currency`.
     pub fn with_payment_currency(mut self, currency: Currency) -> SimpleCashflow {
         self.payment_currency = Some(currency);
         self
     }
 
+    /// Sets the FX fixing method. Builder variant of `set_exchange_fixing_method`.
     pub fn with_exchange_fixing_method(
         mut self,
         method: ExchangeGenerationMethod,
@@ -83,28 +109,36 @@ impl SimpleCashflow {
         self
     }
 
+    /// Convenience shortcut: sets the FX fixing method to a single fixing date.
+    /// Equivalent to `with_exchange_fixing_method(ExchangeGenerationMethod::SingleDate(date))`.
     pub fn with_exchange_fixing_date(mut self, date: Date) -> SimpleCashflow {
         self.exchange_fixing_method =
             Some(ExchangeGenerationMethod::SingleDate(SingleDate::new(date)));
         self
     }
 
+    /// Mutates the discount curve id in place. Builder variant: `with_discount_curve_id`.
     pub fn set_discount_curve_id(&mut self, id: usize) {
         self.discount_curve_id = Some(id);
     }
 
+    /// Mutates the amount in place. Builder variant: `with_amount`.
     pub fn set_amount(&mut self, amount: f64) {
         self.amount = Some(amount);
     }
 
+    /// Mutates the payment currency in place. Builder variant: `with_payment_currency`.
     pub fn set_payment_currency(&mut self, currency: Currency) {
         self.payment_currency = Some(currency);
     }
 
+    /// Mutates the FX fixing method in place. Builder variant: `with_exchange_fixing_method`.
     pub fn set_exchange_fixing_method(&mut self, method: ExchangeGenerationMethod) {
         self.exchange_fixing_method = Some(method);
     }
 
+    /// Convenience shortcut: sets the FX fixing method to a single fixing date.
+    /// Equivalent to `set_exchange_fixing_method(ExchangeGenerationMethod::SingleDate(date))`.
     pub fn set_exchange_fixing_date(&mut self, date: Date) {
         self.exchange_fixing_method =
             Some(ExchangeGenerationMethod::SingleDate(SingleDate::new(date)));
@@ -202,7 +236,7 @@ impl Expires for SimpleCashflow {
 
 impl Scalable for SimpleCashflow {
     fn scale(&mut self, factor: f64) -> Result<()> {
-        let amount = self.amount.clone();
+        let amount = self.amount;
         match amount {
             Some(am) => self.set_amount(am * factor),
             None => {}
@@ -353,6 +387,96 @@ mod tests {
         let date = Date::new(2022, 2, 2);
         let cashflow = SimpleCashflow::new(date, Currency::EUR, Side::Receive).with_amount(100.0);
         assert_eq!(cashflow.exchange_fixing_method()?, &None);
+        Ok(())
+    }
+
+    #[test]
+    fn test_with_exchange_fixing_date_is_shortcut_for_method() -> Result<()> {
+        let date = Date::new(2022, 2, 2);
+        let fixing_date = Date::new(2022, 1, 28);
+        let via_date = SimpleCashflow::new(date, Currency::EUR, Side::Receive)
+            .with_exchange_fixing_date(fixing_date);
+        let via_method = SimpleCashflow::new(date, Currency::EUR, Side::Receive)
+            .with_exchange_fixing_method(ExchangeGenerationMethod::SingleDate(SingleDate::new(
+                fixing_date,
+            )));
+        assert_eq!(
+            via_date.exchange_fixing_method()?,
+            via_method.exchange_fixing_method()?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_set_exchange_fixing_date_is_shortcut_for_method() -> Result<()> {
+        let date = Date::new(2022, 2, 2);
+        let fixing_date = Date::new(2022, 1, 28);
+        let mut via_date = SimpleCashflow::new(date, Currency::EUR, Side::Receive);
+        via_date.set_exchange_fixing_date(fixing_date);
+        let mut via_method = SimpleCashflow::new(date, Currency::EUR, Side::Receive);
+        via_method.set_exchange_fixing_method(ExchangeGenerationMethod::SingleDate(
+            SingleDate::new(fixing_date),
+        ));
+        assert_eq!(
+            via_date.exchange_fixing_method()?,
+            via_method.exchange_fixing_method()?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_df_request_uses_discount_curve_id_and_payment_date() -> Result<()> {
+        let payment_date = Date::new(2024, 6, 1);
+        let cashflow = SimpleCashflow::new(payment_date, Currency::USD, Side::Receive)
+            .with_amount(1000.0)
+            .with_discount_curve_id(7);
+        let req = cashflow.df_request()?.unwrap();
+        assert_eq!(req.provider_id(), 7);
+        assert_eq!(req.date(), payment_date);
+        Ok(())
+    }
+
+    #[test]
+    fn test_df_request_fails_without_discount_curve_id() {
+        let cashflow = SimpleCashflow::new(Date::new(2024, 1, 1), Currency::USD, Side::Receive)
+            .with_amount(100.0);
+        assert!(cashflow.df_request().is_err());
+    }
+
+    #[test]
+    fn test_fwd_request_is_none() -> Result<()> {
+        let cashflow = SimpleCashflow::new(Date::new(2024, 1, 1), Currency::USD, Side::Receive)
+            .with_amount(100.0)
+            .with_discount_curve_id(1);
+        assert!(cashflow.fwd_request()?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn test_fx_fixing_request_is_none() -> Result<()> {
+        let cashflow = SimpleCashflow::new(Date::new(2024, 1, 1), Currency::USD, Side::Receive)
+            .with_amount(100.0)
+            .with_discount_curve_id(1);
+        assert!(cashflow.fx_fixing_request()?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn test_fx_fwd_request_with_fixing_method() -> Result<()> {
+        let payment_date = Date::new(2024, 6, 1);
+        let fixing_date = Date::new(2024, 5, 28);
+        let cashflow = SimpleCashflow::new(payment_date, Currency::CLP, Side::Receive)
+            .with_amount(1_000_000.0)
+            .with_discount_curve_id(1)
+            .with_payment_currency(Currency::USD)
+            .with_exchange_fixing_date(fixing_date);
+        let req = cashflow.fx_fwd_request()?.unwrap();
+        assert_eq!(
+            req.generation_method(),
+            &Some(ExchangeGenerationMethod::SingleDate(SingleDate::new(
+                fixing_date
+            )))
+        );
         Ok(())
     }
 }

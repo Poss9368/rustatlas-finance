@@ -307,7 +307,7 @@ mod tests {
                 compositetermstructure::CompositeTermStructure,
                 discounttermstructure::DiscountTermStructure,
                 flatforwardtermstructure::FlatForwardTermStructure,
-                tenorbasedzeroratetermstructure::TenorBasedZeroRateTermStructure,
+                tenorspreadratetermstructure::TenorSpreadRateTermStructure,
             },
         },
         time::{daycounter::DayCounter, enums::Frequency},
@@ -354,7 +354,7 @@ mod tests {
             RateDefinition::default(),
         ));
 
-        let spread_curve = Arc::new(TenorBasedZeroRateTermStructure::new(
+        let spread_curve = Arc::new(TenorSpreadRateTermStructure::new(
             ref_date,
             vec![
                 Period::new(1, TimeUnit::Days),
@@ -386,7 +386,7 @@ mod tests {
             ref_date + Period::new(1, TimeUnit::Years),
         ];
 
-        let spread_curve_2 = Arc::new(TenorBasedZeroRateTermStructure::new(
+        let spread_curve_2 = Arc::new(TenorSpreadRateTermStructure::new(
             ref_date,
             vec![
                 Period::new(1, TimeUnit::Days),

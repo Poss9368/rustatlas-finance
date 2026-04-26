@@ -1,6 +1,5 @@
 use crate::{
-    cashflows::traits::Payable,
-    core::traits::Registrable,
+    cashflows::traits::{Payable, Registrable},
     models::traits::Model,
     time::period::Period,
     utils::errors::{AtlasError, Result},
@@ -9,10 +8,13 @@ use crate::{
 
 use std::collections::BTreeMap;
 
-/// # NPVByTenorConstVisitor
-/// NPVByTenorConstVisitor is a visitor that calculates the NPV of an instrument by tenor.
-/// Tenor is defined as a tuple of two periods: (start, end).
-/// It assumes that the cashflows of the instrument have already been fixed.
+/// Calculates the NPV of an instrument bucketed by tenor bands.
+///
+/// Returns a `BTreeMap<(Period, Period), f64>` where each key is a `(start, end)` tenor pair
+/// and the value is the sum of discounted cashflows whose payment date falls in
+/// `[reference_date + start, reference_date + end)`. Tenor bands must be provided at construction.
+///
+/// Handles multi-currency instruments the same way as `NPVConstVisitor`.
 pub struct NPVByTenorConstVisitor<'a> {
     model: &'a dyn Model,
     tenors: Vec<(Period, Period)>,
@@ -33,6 +35,16 @@ impl<'a> NPVByTenorConstVisitor<'a> {
             in_local_currency: false,
         }
     }
+    pub fn with_include_today_cashflows(mut self, include_today_cashflows: bool) -> Self {
+        self.include_today_cashflows = include_today_cashflows;
+        self
+    }
+
+    pub fn with_in_local_currency(mut self, in_local_currency: bool) -> Self {
+        self.in_local_currency = in_local_currency;
+        self
+    }
+
     pub fn set_include_today_cashflows(&mut self, include_today_cashflows: bool) {
         self.include_today_cashflows = include_today_cashflows;
     }
@@ -122,8 +134,6 @@ impl<'a, T: HasCashflows> ConstVisit<T> for NPVByTenorConstVisitor<'a> {
         Ok(npv_result)
     }
 }
-
-
 
 #[cfg(test)]
 mod tests {

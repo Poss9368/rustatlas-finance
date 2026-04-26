@@ -1,3 +1,4 @@
+//! Day count convention implementations.
 pub mod actual360;
 pub mod actual365;
 pub mod thirty360;

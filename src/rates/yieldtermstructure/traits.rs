@@ -5,32 +5,53 @@ use crate::{
     time::{date::Date, period::Period},
     utils::errors::Result,
 };
-/// # AdvanceTermStructureInTime
-/// Trait for advancing in time a given object. Returns a represation of the object
-/// as it would be after the given period.
-/// 
-/// * advance_to_period - Advance to a given period.
-/// * advance_to_date - Advance to a given date.
+
+/// Produces a new term structure rolled forward to a future reference date.
+///
+/// The returned curve answers discount factor and forward rate queries as if
+/// `reference_date` were the new "as-of" date. All dates before the new
+/// reference date are no longer valid inputs.
+///
+/// ## Contracts
+/// - `advance_to_date(d)` returns `Err` if `d < self.reference_date()`.
+/// - `advance_to_period(p)` with a negative period should return `Err`.
+/// - The advanced curve must satisfy `discount_factor(new_reference_date) == 1.0`.
+///
+/// ## Advance strategies by model type
+/// - **Parametric curves** (Nelson-Siegel, Svensson): preserve the original
+///   curve shape by storing `P(t0, t1)` and computing
+///   `P(t1, T) = P(t0, T) / P(t0, t1)`.
+/// - **Interpolated curves** (Discount, ZeroRate): rebuild the pillar grid
+///   from the new reference date, re-normalising discount factors.
+/// - **Vasicek**: propagates `r0` to `E[r(t1)|r(t0)]` using the conditional mean.
+/// - **Tenor-based curves**: only shift `reference_date`; the spread shape is
+///   invariant by construction.
 pub trait AdvanceTermStructureInTime {
+    /// Returns a new term structure with `reference_date` advanced by `period`.
     fn advance_to_period(&self, period: Period) -> Result<Arc<dyn YieldTermStructureTrait>>;
+
+    /// Returns a new term structure with `reference_date` set to `date`.
+    ///
+    /// Returns `Err` if `date < self.reference_date()`.
     fn advance_to_date(&self, date: Date) -> Result<Arc<dyn YieldTermStructureTrait>>;
 }
 
-/// # YieldTermStructureTrait
-/// Trait that defines a yield term structure.
+/// A complete yield term structure: discount factors, forward rates, and
+/// the ability to roll forward in time.
 ///
-/// ## Note
-/// This trait is a combination of the following traits:
-/// - YieldProvider
-/// - HasReferenceDate
-/// - AdvanceTermStructureInTime
-/// - Send
+/// Combines `YieldProvider` (pricing), `HasReferenceDate` (anchoring),
+/// `AdvanceTermStructureInTime` (time evolution), and `Send + Sync`
+/// (thread safety for parallel pricing engines).
 ///
-/// Send is required to be able to send the trait to another thread.
+/// `pillar_dates` is optional — interpolated curves expose their grid points
+/// for bootstrapping and diagnostics; parametric and flat curves return `None`.
 pub trait YieldTermStructureTrait:
     YieldProvider + HasReferenceDate + AdvanceTermStructureInTime + Send + Sync
 {
-    /// Returns the pillar dates of the term structure if available
+    /// Pillar dates of the term structure, if applicable.
+    ///
+    /// Returns `Some` for interpolated curves (e.g. `DiscountTermStructure`,
+    /// `ZeroRateTermStructure`) and `None` for parametric or flat curves.
     fn pillar_dates(&self) -> Option<Vec<Date>> {
         None
     }

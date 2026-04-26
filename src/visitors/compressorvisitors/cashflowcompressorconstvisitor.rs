@@ -4,9 +4,9 @@ use crate::{
     cashflows::{
         cashflow::Cashflow,
         side::Side,
-        traits::{InterestAccrual, Payable},
+        traits::{HasDiscountCurveId, HasForecastCurveId, InterestAccrual, Payable},
     },
-    core::traits::{HasCurrency, HasDiscountCurveId, HasForecastCurveId},
+    core::traits::HasCurrency,
     currencies::enums::Currency,
     instruments::{
         loandepos::{hybridrateinstrument::HybridRateInstrument, instrument::Instrument},

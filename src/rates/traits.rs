@@ -4,23 +4,37 @@ use crate::{
     utils::errors::Result,
 };
 
-/// # HasReferenceDate
-/// Implement this trait for a struct that has a reference date.
+/// Provides access to a reference date — the "as-of" date for market data.
 ///
-/// * reference_date - Get the reference date.
+/// All pricing and discounting is relative to this date.
+/// Implementors must return `Err` from `discount_factor` for any date
+/// strictly before `reference_date`.
 pub trait HasReferenceDate {
     fn reference_date(&self) -> Date;
 }
 
-/// # YieldProvider
-/// Implement this trait for a struct that provides yield information.
+/// A source of discount factors and forward rates anchored to a reference date.
 ///
-/// * discount_factor - Get the discount factor for a given date.
-/// * forward_rate - Get the forward rate between two dates.
-///
-pub trait YieldProvider: HasReferenceDate {
+/// ## Contracts
+/// - `discount_factor(reference_date) == 1.0`
+/// - `discount_factor(T) ∈ (0, 1]` for `T >= reference_date`
+/// - `discount_factor(T) → Err` for `T < reference_date`
+/// - `discount_factor_between_dates(t, T) == discount_factor(T) / discount_factor(t)`
+/// - `forward_rate` is consistent with the ratio of discount factors
+pub trait YieldProvider: HasReferenceDate + Send + Sync {
+    /// Zero-coupon discount factor P(reference_date, date).
+    ///
+    /// Returns `Err` if `date < reference_date`.
     fn discount_factor(&self, date: Date) -> Result<f64>;
+
+    /// Forward discount factor P(start_date, end_date).
+    ///
+    /// Equivalent to `discount_factor(end_date) / discount_factor(start_date)`.
     fn discount_factor_between_dates(&self, start_date: Date, end_date: Date) -> Result<f64>;
+
+    /// Forward rate between `start_date` and `end_date` in the requested convention.
+    ///
+    /// Derived from `discount_factor_between_dates` via `implied_rate`.
     fn forward_rate(
         &self,
         start_date: Date,
@@ -30,8 +44,14 @@ pub trait YieldProvider: HasReferenceDate {
         day_counter: DayCounter,
     ) -> Result<f64>;
 
+    /// Compound factor 1 / P(reference_date, date).
     fn compound_factor(&self, date: Date) -> Result<f64> {
-        let df = self.discount_factor(date)?;
-        return Ok(1.0 / df);
+        Ok(1.0 / self.discount_factor(date)?)
+    }
+
+    /// Compound factor P(start_date, reference_date) / P(end_date, reference_date)
+    /// = 1 / P(start_date, end_date).
+    fn compound_factor_between_dates(&self, start_date: Date, end_date: Date) -> Result<f64> {
+        Ok(self.discount_factor(start_date)? / self.discount_factor(end_date)?)
     }
 }

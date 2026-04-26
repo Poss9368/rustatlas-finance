@@ -224,6 +224,42 @@ impl InterestRate {
     pub fn discount_factor(&self, start: Date, end: Date) -> f64 {
         return 1.0 / self.compound_factor(start, end);
     }
+
+    pub fn discount_factor_from_yf(&self, year_fraction: f64) -> f64 {
+        return 1.0 / self.compound_factor_from_yf(year_fraction);
+    }
+
+    pub fn discount_factor_dr_from_yf(&self, year_fraction: f64) -> f64 {
+        let r = self.rate();
+        let compounding = self.compounding();
+        let n = self.frequency() as i64 as f64;
+        let df = self.discount_factor_from_yf(year_fraction);
+        match compounding {
+            Compounding::Simple => - df *  df * year_fraction,
+            Compounding::Compounded => -year_fraction *  df / (1.0 + r / n),
+            Compounding::Continuous => - df * year_fraction,
+            Compounding::SimpleThenCompounded => {
+                if year_fraction <= 1.0 / n {
+                    - df *  df * year_fraction
+                } else {
+                    -year_fraction *  df / (1.0 + r / n)
+                }
+            }
+            Compounding::CompoundedThenSimple => {
+                if year_fraction > 1.0 / n {
+                    - df * df * year_fraction
+                } else {
+                    -year_fraction *  df / (1.0 + r / n)
+                }
+            }
+        }
+    }
+
+    pub fn discount_factor_dr(&self, start: Date, end: Date) -> f64 {
+        let day_counter = self.day_counter();
+        let year_fraction = day_counter.year_fraction(start, end);
+        return self.discount_factor_dr_from_yf(year_fraction);
+    }
 }
 
 #[cfg(test)]
@@ -568,11 +604,9 @@ mod tests {
                 test_case.frequency2,
             );
 
-            let implied_rate = rate_definition.implied_rate(
-                rate.compound_factor_from_yf(test_case.time),
-                test_case.time,
-            )
-            .unwrap();
+            let implied_rate = rate_definition
+                .implied_rate(rate.compound_factor_from_yf(test_case.time), test_case.time)
+                .unwrap();
 
             assert!(
                 (implied_rate.rate() - test_case.rate2).abs()

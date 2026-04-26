@@ -5,11 +5,9 @@ use std::{
 
 use crate::{
     core::{
-        marketstore::MarketStore,
+        marketdataprovider::MarketDataProvider,
         meta::{DiscountFactorRequest, ExchangeRateRequest, ForwardRateRequest},
     },
-    currencies::{enums::Currency, exchangerategeneration::ExchangeGenerationMethod},
-    rates::{indexstore::ReadIndex, traits::HasReferenceDate},
     time::date::Date,
     utils::errors::{AtlasError, Result},
 };
@@ -17,25 +15,30 @@ use crate::{
 use super::traits::Model;
 
 /// # SimpleModel
-/// A simple model that provides market data based on the current market state. Uses the
-/// market store to get the market data (curves, currencies and others). All values are calculated using the
-/// reference date and local currency of the market store.
+/// A model that provides market data by delegating to any `MarketDataProvider`.
 ///
-/// ## Parameters
-/// * `market_store` - The market store.
-/// * `transform_currencies` - If true, the model will transform the currencies to the local currency of the market store.
+/// The provider can be a `MarketStore` (deterministic, curve-based) or any
+/// future implementation (stochastic, scenario-based, etc.). `SimpleModel`
+/// adds a read-through cache on top of the provider to avoid redundant
+/// computations within a single pricing pass.
+///
+/// ## Usage
+/// ```ignore
+/// let model = SimpleModel::new(&market_store);
+/// let npv = NPVConstVisitor::new(&model, true).visit(&instrument)?;
+/// ```
 #[derive(Clone)]
 pub struct SimpleModel<'a> {
-    market_store: &'a MarketStore,
+    provider: &'a dyn MarketDataProvider,
     discount_factors_cache: Arc<RwLock<HashMap<DiscountFactorRequest, f64>>>,
     forward_rates_cache: Arc<RwLock<HashMap<ForwardRateRequest, f64>>>,
     fx_cache: Arc<RwLock<HashMap<ExchangeRateRequest, f64>>>,
 }
 
 impl<'a> SimpleModel<'a> {
-    pub fn new(market_store: &'a MarketStore) -> SimpleModel<'a> {
+    pub fn new(provider: &'a dyn MarketDataProvider) -> SimpleModel<'a> {
         SimpleModel {
-            market_store,
+            provider,
             discount_factors_cache: Arc::new(RwLock::new(HashMap::new())),
             forward_rates_cache: Arc::new(RwLock::new(HashMap::new())),
             fx_cache: Arc::new(RwLock::new(HashMap::new())),
@@ -65,202 +68,75 @@ impl<'a> SimpleModel<'a> {
             cache.clear();
         }
     }
-
-    pub fn currency_parity(
-        &self,
-        first_currency: Currency,
-        second_currency: Currency,
-        date: Date,
-        history: bool,
-    ) -> Result<f64> {
-        if first_currency == second_currency {
-            return Ok(1.0);
-        }
-
-        let spot = self
-            .market_store
-            .exchange_rate_store()
-            .get_exchange_rate(first_currency, second_currency)?;
-
-        if date == self.reference_date() {
-            return Ok(spot);
-        }
-
-        if date > self.reference_date() {
-            let currency_forescast_factor = self
-                .market_store
-                .index_store()
-                .currency_forescast_factor(first_currency, second_currency, date)?;
-            return Ok(spot * currency_forescast_factor);
-        }
-
-        if date < self.reference_date() {
-            if history {
-                return self
-                    .market_store
-                    .exchange_rate_store()
-                    .get_exchange_rate_history(first_currency, second_currency, date);
-            } else {
-                return Err(AtlasError::InvalidValueErr(
-                    "Date is before reference date".to_string(),
-                ));
-            }
-        }
-
-        return Ok(0.0);
-    }
 }
 
 impl<'a> Model for SimpleModel<'a> {
     fn reference_date(&self) -> Date {
-        self.market_store.reference_date()
+        self.provider.reference_date()
     }
 
-    fn gen_df_data(&self, df_request: &DiscountFactorRequest) -> Result<f64> {
-        // 1.- Check cache and return if hit
-        if let Some(hit) = {
-            self.discount_factors_cache
-                .read()
-                .map_err(|_| AtlasError::PoisonedCacheErr("discount_factors_cache".to_string()))?
-                .get(df_request)
-                .copied()
-        } {
+    fn gen_df_data(&self, req: &DiscountFactorRequest) -> Result<f64> {
+        if let Some(hit) = self
+            .discount_factors_cache
+            .read()
+            .map_err(|_| AtlasError::PoisonedCacheErr("discount_factors_cache".to_string()))?
+            .get(req)
+            .copied()
+        {
             return Ok(hit);
         }
 
-        // 2.- no cache hit, gen data
-        let date = df_request.date();
-        let ref_date = self.market_store.reference_date();
+        let computed = self.provider.discount_factor(req)?;
 
-        let computed = if ref_date > date {
-            0.0
-        } else if ref_date == date {
-            1.0
-        } else {
-            let id = df_request.provider_id();
-            let index = self.market_store.get_index(id)?;
-            let curve = index.read_index()?.term_structure()?;
-            let df = curve.discount_factor(date)?;
-
-            let currency_forescast_factor = match df_request.discount_currency() {
-                Some(currency) => match index.read_index()?.currency()? {
-                    Some(currency_index) => self
-                        .market_store
-                        .index_store()
-                        .currency_forescast_factor(currency_index, currency, date)?,
-                    None => 1.0,
-                },
-                None => 1.0,
-            };
-            df * currency_forescast_factor
-        };
-
-        // 3.- Cache data
         let mut cache = self
             .discount_factors_cache
             .write()
             .map_err(|_| AtlasError::PoisonedCacheErr("discount_factors_cache".to_string()))?;
-        let entry = cache.entry(df_request.clone()).or_insert(computed);
+        let entry = cache.entry(req.clone()).or_insert(computed);
         Ok(*entry)
     }
 
-    fn gen_fwd_data(&self, fwd: &ForwardRateRequest) -> Result<f64> {
-        // 1.- Check cache and return if hit
-        if let Some(hit) = {
-            self.forward_rates_cache
-                .read()
-                .map_err(|_| AtlasError::PoisonedCacheErr("forward_rates_cache".to_string()))?
-                .get(fwd)
-                .copied()
-        } {
+    fn gen_fwd_data(&self, req: &ForwardRateRequest) -> Result<f64> {
+        if let Some(hit) = self
+            .forward_rates_cache
+            .read()
+            .map_err(|_| AtlasError::PoisonedCacheErr("forward_rates_cache".to_string()))?
+            .get(req)
+            .copied()
+        {
             return Ok(hit);
         }
 
-        // 2.- no cache hit, gen data
-        let ref_date = self.market_store.reference_date();
-        let computed = if fwd.end_date() <= ref_date {
-            0.0
-        } else {
-            let index = self.market_store.get_index(fwd.provider_id())?;
-            let index_guard = index.read_index()?;
-            index_guard.forward_rate(
-                fwd.start_date(),
-                fwd.end_date(),
-                fwd.compounding(),
-                fwd.frequency(),
-                fwd.day_counter(),
-            )?
-        };
+        let computed = self.provider.forward_rate(req)?;
 
-        // 3.- Cache data
         let mut cache = self
             .forward_rates_cache
             .write()
-            .map_err(|_| AtlasError::PoisonedCacheErr("forward_rates_cache".into()))?;
-        let entry = cache.entry(fwd.clone()).or_insert(computed);
+            .map_err(|_| AtlasError::PoisonedCacheErr("forward_rates_cache".to_string()))?;
+        let entry = cache.entry(req.clone()).or_insert(computed);
         Ok(*entry)
     }
 
-    fn gen_fx_data(&self, fx: &ExchangeRateRequest) -> Result<f64> {
-        // 1.- Check cache and return if hit
-        if let Some(hit) = {
-            self.fx_cache
-                .read()
-                .map_err(|_| AtlasError::PoisonedCacheErr("fx_cache".into()))?
-                .get(fx)
-                .copied()
-        } {
+    fn gen_fx_data(&self, req: &ExchangeRateRequest) -> Result<f64> {
+        if let Some(hit) = self
+            .fx_cache
+            .read()
+            .map_err(|_| AtlasError::PoisonedCacheErr("fx_cache".to_string()))?
+            .get(req)
+            .copied()
+        {
             return Ok(hit);
         }
 
-        // 2.- no cache hit, gen data
-        let first_ccy = fx.first_currency();
-        let second_ccy = fx
-            .second_currency()
-            .unwrap_or_else(|| self.market_store.local_currency());
-
-        let computed = if first_ccy == second_ccy {
-            1.0
-        } else {
-            match fx.generation_method() {
-                Some(ExchangeGenerationMethod::SingleDate(single)) => {
-                    self.currency_parity(first_ccy, second_ccy, single.date(), false)?
-                }
-                Some(ExchangeGenerationMethod::DateWindow(window)) => {
-                    let total = window
-                        .date_window()
-                        .iter()
-                        .map(|date| self.currency_parity(first_ccy, second_ccy, *date, true))
-                        .collect::<Result<Vec<f64>>>()?
-                        .into_iter()
-                        .sum::<f64>();
-                    total / window.number_of_dates() as f64
-                }
-                Some(ExchangeGenerationMethod::Triangulation(tri)) => {
-                    let pivot = tri.triangulation_curency();
-                    let first = self.currency_parity(first_ccy, pivot, tri.first_date(), true)?;
-                    let second =
-                        self.currency_parity(second_ccy, pivot, tri.second_date(), true)?;
-                    first / second
-                }
-                None => self
-                    .market_store
-                    .exchange_rate_store()
-                    .get_exchange_rate(first_ccy, second_ccy)?,
-            }
-        };
+        let computed = self.provider.exchange_rate(req)?;
 
         let mut cache = self
             .fx_cache
             .write()
-            .map_err(|_| AtlasError::PoisonedCacheErr("fx_cache".into()))?;
-        let entry = cache.entry(fx.clone()).or_insert(computed);
+            .map_err(|_| AtlasError::PoisonedCacheErr("fx_cache".to_string()))?;
+        let entry = cache.entry(req.clone()).or_insert(computed);
         Ok(*entry)
     }
-
-    // fn gen_numerarie(&self, _: &MarketRequest) -> Result<f64> {
-    //     Ok(1.0)
-    // }
 }
 
 #[cfg(test)]
@@ -270,7 +146,7 @@ mod tests {
     use crate::{
         core::{
             marketstore::MarketStore,
-            meta::{DiscountFactorRequest, ExchangeRateRequest},
+            meta::{DiscountFactorRequest, ExchangeRateRequest, ForwardRateRequest},
         },
         currencies::{
             enums::Currency,
@@ -361,67 +237,17 @@ mod tests {
         exchange_rate_store.add_exchange_rate(Currency::CLP, Currency::USD, 800.0);
         exchange_rate_store.add_exchange_rate(Currency::CLP, Currency::CLF, 35_000.0);
 
-        exchange_rate_store.add_exchange_rate_history(
-            Currency::CLP,
-            Currency::USD,
-            ref_date - 1,
-            799.0,
-        );
-        exchange_rate_store.add_exchange_rate_history(
-            Currency::CLP,
-            Currency::USD,
-            ref_date - 2,
-            798.0,
-        );
-        exchange_rate_store.add_exchange_rate_history(
-            Currency::CLP,
-            Currency::USD,
-            ref_date - 3,
-            797.0,
-        );
-        exchange_rate_store.add_exchange_rate_history(
-            Currency::CLP,
-            Currency::USD,
-            ref_date - 4,
-            796.0,
-        );
-        exchange_rate_store.add_exchange_rate_history(
-            Currency::CLP,
-            Currency::USD,
-            ref_date - 5,
-            795.0,
-        );
+        exchange_rate_store.add_exchange_rate_history(Currency::CLP, Currency::USD, ref_date - 1, 799.0);
+        exchange_rate_store.add_exchange_rate_history(Currency::CLP, Currency::USD, ref_date - 2, 798.0);
+        exchange_rate_store.add_exchange_rate_history(Currency::CLP, Currency::USD, ref_date - 3, 797.0);
+        exchange_rate_store.add_exchange_rate_history(Currency::CLP, Currency::USD, ref_date - 4, 796.0);
+        exchange_rate_store.add_exchange_rate_history(Currency::CLP, Currency::USD, ref_date - 5, 795.0);
 
-        exchange_rate_store.add_exchange_rate_history(
-            Currency::CLP,
-            Currency::CLF,
-            ref_date - 1,
-            34_500.0,
-        );
-        exchange_rate_store.add_exchange_rate_history(
-            Currency::CLP,
-            Currency::CLF,
-            ref_date - 2,
-            34_000.0,
-        );
-        exchange_rate_store.add_exchange_rate_history(
-            Currency::CLP,
-            Currency::CLF,
-            ref_date - 3,
-            33_500.0,
-        );
-        exchange_rate_store.add_exchange_rate_history(
-            Currency::CLP,
-            Currency::CLF,
-            ref_date - 4,
-            33_000.0,
-        );
-        exchange_rate_store.add_exchange_rate_history(
-            Currency::CLP,
-            Currency::CLF,
-            ref_date - 5,
-            32_500.0,
-        );
+        exchange_rate_store.add_exchange_rate_history(Currency::CLP, Currency::CLF, ref_date - 1, 34_500.0);
+        exchange_rate_store.add_exchange_rate_history(Currency::CLP, Currency::CLF, ref_date - 2, 34_000.0);
+        exchange_rate_store.add_exchange_rate_history(Currency::CLP, Currency::CLF, ref_date - 3, 33_500.0);
+        exchange_rate_store.add_exchange_rate_history(Currency::CLP, Currency::CLF, ref_date - 4, 33_000.0);
+        exchange_rate_store.add_exchange_rate_history(Currency::CLP, Currency::CLF, ref_date - 5, 32_500.0);
 
         print!("{}", market_store);
         return Ok(market_store);
@@ -527,18 +353,10 @@ mod tests {
         let market_store = create_marketstore().unwrap();
         let model = SimpleModel::new(&market_store);
 
-        let request = ExchangeRateRequest::new(
-            Currency::USD,
-            Some(Currency::CLP),
-            Some(Date::new(2022, 1, 1)),
-        );
+        let request = ExchangeRateRequest::new(Currency::USD, Some(Currency::CLP), Some(Date::new(2022, 1, 1)));
         let fx1 = model.gen_fx_data(&request).unwrap();
 
-        let request = ExchangeRateRequest::new(
-            Currency::CLF,
-            Some(Currency::CLP),
-            Some(Date::new(2022, 1, 1)),
-        );
+        let request = ExchangeRateRequest::new(Currency::CLF, Some(Currency::CLP), Some(Date::new(2022, 1, 1)));
         let fx2 = model.gen_fx_data(&request).unwrap();
 
         let genereation_method = ExchangeGenerationMethod::Triangulation(Triangulation::new(
@@ -546,15 +364,10 @@ mod tests {
             Date::new(2022, 1, 1),
             Date::new(2022, 1, 1),
         ));
-        let request = ExchangeRateRequest::new_with_method(
-            Currency::USD,
-            Some(Currency::CLF),
-            Some(genereation_method),
-        );
+        let request = ExchangeRateRequest::new_with_method(Currency::USD, Some(Currency::CLF), Some(genereation_method));
         let fx3 = model.gen_fx_data(&request).unwrap();
 
         assert!((fx1 / fx2 - fx3).abs() < 1e-6);
-
         Ok(())
     }
 
@@ -563,18 +376,10 @@ mod tests {
         let market_store = create_marketstore().unwrap();
         let model = SimpleModel::new(&market_store);
 
-        let request = ExchangeRateRequest::new(
-            Currency::USD,
-            Some(Currency::CLP),
-            Some(Date::new(2022, 1, 1)),
-        );
+        let request = ExchangeRateRequest::new(Currency::USD, Some(Currency::CLP), Some(Date::new(2022, 1, 1)));
         let fx1 = model.gen_fx_data(&request).unwrap();
 
-        let request = ExchangeRateRequest::new(
-            Currency::CLF,
-            Some(Currency::CLP),
-            Some(Date::new(2022, 1, 1) + 1),
-        );
+        let request = ExchangeRateRequest::new(Currency::CLF, Some(Currency::CLP), Some(Date::new(2022, 1, 1) + 1));
         let fx2 = model.gen_fx_data(&request).unwrap();
 
         let genereation_method = ExchangeGenerationMethod::Triangulation(Triangulation::new(
@@ -582,27 +387,14 @@ mod tests {
             Date::new(2022, 1, 1),
             Date::new(2022, 1, 1) + 1,
         ));
-        let request = ExchangeRateRequest::new_with_method(
-            Currency::USD,
-            Some(Currency::CLF),
-            Some(genereation_method),
-        );
+        let request = ExchangeRateRequest::new_with_method(Currency::USD, Some(Currency::CLF), Some(genereation_method));
         let fx3 = model.gen_fx_data(&request).unwrap();
-
         assert!((fx1 / fx2 - fx3).abs() < 1e-6);
 
-        let request = ExchangeRateRequest::new(
-            Currency::USD,
-            Some(Currency::CLP),
-            Some(Date::new(2022, 1, 1) + 1),
-        );
+        let request = ExchangeRateRequest::new(Currency::USD, Some(Currency::CLP), Some(Date::new(2022, 1, 1) + 1));
         let fx1 = model.gen_fx_data(&request).unwrap();
 
-        let request = ExchangeRateRequest::new(
-            Currency::CLF,
-            Some(Currency::CLP),
-            Some(Date::new(2022, 1, 1)),
-        );
+        let request = ExchangeRateRequest::new(Currency::CLF, Some(Currency::CLP), Some(Date::new(2022, 1, 1)));
         let fx2 = model.gen_fx_data(&request).unwrap();
 
         let genereation_method = ExchangeGenerationMethod::Triangulation(Triangulation::new(
@@ -610,13 +402,8 @@ mod tests {
             Date::new(2022, 1, 1) + 1,
             Date::new(2022, 1, 1),
         ));
-        let request = ExchangeRateRequest::new_with_method(
-            Currency::USD,
-            Some(Currency::CLF),
-            Some(genereation_method),
-        );
+        let request = ExchangeRateRequest::new_with_method(Currency::USD, Some(Currency::CLF), Some(genereation_method));
         let fx3 = model.gen_fx_data(&request).unwrap();
-
         assert!((fx1 / fx2 - fx3).abs() < 1e-6);
 
         Ok(())
@@ -627,18 +414,10 @@ mod tests {
         let market_store = create_marketstore().unwrap();
         let model = SimpleModel::new(&market_store);
 
-        let request = ExchangeRateRequest::new(
-            Currency::USD,
-            Some(Currency::CLP),
-            Some(Date::new(2020, 1, 1)),
-        );
+        let request = ExchangeRateRequest::new(Currency::USD, Some(Currency::CLP), Some(Date::new(2020, 1, 1)));
         let fx1 = model.gen_fx_data(&request).unwrap();
 
-        let request = ExchangeRateRequest::new(
-            Currency::CLF,
-            Some(Currency::CLP),
-            Some(Date::new(2020, 1, 1) + 1),
-        );
+        let request = ExchangeRateRequest::new(Currency::CLF, Some(Currency::CLP), Some(Date::new(2020, 1, 1) + 1));
         let fx2 = model.gen_fx_data(&request).unwrap();
 
         let genereation_method = ExchangeGenerationMethod::Triangulation(Triangulation::new(
@@ -646,13 +425,8 @@ mod tests {
             Date::new(2020, 1, 1),
             Date::new(2020, 1, 1) + 1,
         ));
-        let request = ExchangeRateRequest::new_with_method(
-            Currency::USD,
-            Some(Currency::CLF),
-            Some(genereation_method),
-        );
+        let request = ExchangeRateRequest::new_with_method(Currency::USD, Some(Currency::CLF), Some(genereation_method));
         let fx3 = model.gen_fx_data(&request).unwrap();
-
         assert!((fx1 / fx2 - fx3).abs() < 1e-6);
 
         let genereation_method = ExchangeGenerationMethod::Triangulation(Triangulation::new(
@@ -660,11 +434,7 @@ mod tests {
             Date::new(2020, 1, 1),
             Date::new(2020, 1, 1) - 1,
         ));
-        let request = ExchangeRateRequest::new_with_method(
-            Currency::USD,
-            Some(Currency::CLF),
-            Some(genereation_method),
-        );
+        let request = ExchangeRateRequest::new_with_method(Currency::USD, Some(Currency::CLF), Some(genereation_method));
         let fx3 = model.gen_fx_data(&request).unwrap();
         assert!((34_500.0 / 800.0 - fx3).abs() < 1e-6);
 
@@ -673,11 +443,7 @@ mod tests {
             Date::new(2020, 1, 1),
             Date::new(2020, 1, 1) - 2,
         ));
-        let request = ExchangeRateRequest::new_with_method(
-            Currency::USD,
-            Some(Currency::CLF),
-            Some(genereation_method),
-        );
+        let request = ExchangeRateRequest::new_with_method(Currency::USD, Some(Currency::CLF), Some(genereation_method));
         let fx3 = model.gen_fx_data(&request).unwrap();
         assert!((34_000.0 / 800.0 - fx3).abs() < 1e-6);
 
@@ -686,11 +452,7 @@ mod tests {
             Date::new(2020, 1, 1) - 1,
             Date::new(2020, 1, 1) - 2,
         ));
-        let request = ExchangeRateRequest::new_with_method(
-            Currency::USD,
-            Some(Currency::CLF),
-            Some(genereation_method),
-        );
+        let request = ExchangeRateRequest::new_with_method(Currency::USD, Some(Currency::CLF), Some(genereation_method));
         let fx3 = model.gen_fx_data(&request).unwrap();
         assert!((34_000.0 / 799.0 - fx3).abs() < 1e-6);
         Ok(())
@@ -701,15 +463,12 @@ mod tests {
         let market_store = create_marketstore().unwrap();
         let model = SimpleModel::new(&market_store);
         let method = ExchangeGenerationMethod::SingleDate(SingleDate::new(Date::new(2020, 1, 1)));
-        let request =
-            ExchangeRateRequest::new_with_method(Currency::USD, Some(Currency::CLF), Some(method));
+        let request = ExchangeRateRequest::new_with_method(Currency::USD, Some(Currency::CLF), Some(method));
         let fx1 = model.gen_fx_data(&request).unwrap();
         assert!(35_000.0 / 800.0 - fx1 < 1e-6);
 
-        let method =
-            ExchangeGenerationMethod::SingleDate(SingleDate::new(Date::new(2020, 1, 1) - 1));
-        let request =
-            ExchangeRateRequest::new_with_method(Currency::USD, Some(Currency::CLF), Some(method));
+        let method = ExchangeGenerationMethod::SingleDate(SingleDate::new(Date::new(2020, 1, 1) - 1));
+        let request = ExchangeRateRequest::new_with_method(Currency::USD, Some(Currency::CLF), Some(method));
         let fx2 = model.gen_fx_data(&request);
         assert!(fx2.is_err());
 
@@ -728,8 +487,7 @@ mod tests {
             Date::new(2020, 1, 1) - 3,
         ]));
 
-        let request =
-            ExchangeRateRequest::new_with_method(Currency::USD, Some(Currency::CLP), Some(method));
+        let request = ExchangeRateRequest::new_with_method(Currency::USD, Some(Currency::CLP), Some(method));
         let fx1 = model.gen_fx_data(&request).unwrap();
 
         println!("{}", fx1);
@@ -750,8 +508,7 @@ mod tests {
             Date::new(2020, 1, 1) - 100,
         ]));
 
-        let request =
-            ExchangeRateRequest::new_with_method(Currency::USD, Some(Currency::CLP), Some(method));
+        let request = ExchangeRateRequest::new_with_method(Currency::USD, Some(Currency::CLP), Some(method));
         let fx1 = model.gen_fx_data(&request);
 
         assert!(fx1.is_err());
@@ -763,11 +520,7 @@ mod tests {
         let market_store = create_marketstore()?;
         let model = SimpleModel::new(&market_store);
 
-        let request = ExchangeRateRequest::new(
-            Currency::USD,
-            Some(Currency::CLP),
-            Some(Date::new(2020, 1, 1)),
-        );
+        let request = ExchangeRateRequest::new(Currency::USD, Some(Currency::CLP), Some(Date::new(2020, 1, 1)));
         let fx1 = model.gen_fx_data(&request).unwrap();
 
         let fx_cache = model.fx_cache();
@@ -779,19 +532,132 @@ mod tests {
 
     #[test]
     fn test_model_cache_clear() -> Result<()> {
-            let market_store = create_marketstore()?;
+        let market_store = create_marketstore()?;
         let model = SimpleModel::new(&market_store);
 
-        let request = ExchangeRateRequest::new(
-            Currency::USD,
-            Some(Currency::CLP),
-            Some(Date::new(2020, 1, 1)),
-        );
+        let request = ExchangeRateRequest::new(Currency::USD, Some(Currency::CLP), Some(Date::new(2020, 1, 1)));
         let _ = model.gen_fx_data(&request).unwrap();
         model.clear_cache();
         let fx_cache = model.fx_cache();
         let fx_cache = fx_cache.read().unwrap();
         assert!(!fx_cache.contains_key(&request));
+        Ok(())
+    }
+
+    // --- MarketDataProvider integration tests ---
+
+    #[test]
+    fn test_simple_model_accepts_dyn_provider() -> Result<()> {
+        // Verifies that SimpleModel::new accepts &dyn MarketDataProvider explicitly,
+        // not just &MarketStore. This is the key regression test for the refactor.
+        let market_store = create_marketstore()?;
+        let provider: &dyn crate::core::marketdataprovider::MarketDataProvider = &market_store;
+        let model = SimpleModel::new(provider);
+        assert_eq!(model.reference_date(), market_store.reference_date());
+        Ok(())
+    }
+
+    #[test]
+    fn test_simple_model_reference_date_delegates_to_provider() -> Result<()> {
+        let market_store = create_marketstore()?;
+        let model = SimpleModel::new(&market_store);
+        assert_eq!(model.reference_date(), Date::new(2020, 1, 1));
+        Ok(())
+    }
+
+    #[test]
+    fn test_simple_model_df_cache_hit() -> Result<()> {
+        let market_store = create_marketstore()?;
+        let model = SimpleModel::new(&market_store);
+        let date = Date::new(2021, 1, 1);
+        let req = DiscountFactorRequest::new(0, date);
+
+        let df1 = model.gen_df_data(&req)?;
+        // Second call should hit cache and return same value
+        let df2 = model.gen_df_data(&req)?;
+        assert_eq!(df1, df2);
+
+        let cache = model.discount_factors_cache().read().unwrap();
+        assert!(cache.contains_key(&req));
+        Ok(())
+    }
+
+    #[test]
+    fn test_simple_model_fwd_cache_hit() -> Result<()> {
+        use crate::{
+            rates::enums::Compounding,
+            time::daycounter::DayCounter,
+        };
+        let market_store = create_marketstore()?;
+        let model = SimpleModel::new(&market_store);
+        let start = Date::new(2021, 1, 1);
+        let end = Date::new(2022, 1, 1);
+        let req = ForwardRateRequest::new(
+            0, start, end,
+            Compounding::Simple,
+            Frequency::Annual,
+            DayCounter::Actual360,
+        );
+
+        let fwd1 = model.gen_fwd_data(&req)?;
+        let fwd2 = model.gen_fwd_data(&req)?;
+        assert_eq!(fwd1, fwd2);
+
+        let cache = model.forward_rates_cache().read().unwrap();
+        assert!(cache.contains_key(&req));
+        Ok(())
+    }
+
+    #[test]
+    fn test_simple_model_fx_cache_hit() -> Result<()> {
+        let market_store = create_marketstore()?;
+        let model = SimpleModel::new(&market_store);
+        let req = ExchangeRateRequest::new(Currency::USD, Some(Currency::CLP), Some(Date::new(2021, 1, 1)));
+
+        let fx1 = model.gen_fx_data(&req)?;
+        let fx2 = model.gen_fx_data(&req)?;
+        assert_eq!(fx1, fx2);
+
+        let cache = model.fx_cache().read().unwrap();
+        assert!(cache.contains_key(&req));
+        Ok(())
+    }
+
+    #[test]
+    fn test_simple_model_clear_cache_removes_all_entries() -> Result<()> {
+        let market_store = create_marketstore()?;
+        let model = SimpleModel::new(&market_store);
+
+        // Populate all three caches
+        let df_req = DiscountFactorRequest::new(0, Date::new(2021, 1, 1));
+        let fx_req = ExchangeRateRequest::new(Currency::USD, Some(Currency::CLP), Some(Date::new(2021, 1, 1)));
+        let _ = model.gen_df_data(&df_req)?;
+        let _ = model.gen_fx_data(&fx_req)?;
+
+        model.clear_cache();
+
+        assert!(model.discount_factors_cache().read().unwrap().is_empty());
+        assert!(model.forward_rates_cache().read().unwrap().is_empty());
+        assert!(model.fx_cache().read().unwrap().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn test_simple_model_df_before_reference_date_returns_zero() -> Result<()> {
+        let market_store = create_marketstore()?;
+        let model = SimpleModel::new(&market_store);
+        let past = Date::new(2019, 1, 1);
+        let req = DiscountFactorRequest::new(0, past);
+        assert_eq!(model.gen_df_data(&req)?, 0.0);
+        Ok(())
+    }
+
+    #[test]
+    fn test_simple_model_df_at_reference_date_returns_one() -> Result<()> {
+        let market_store = create_marketstore()?;
+        let model = SimpleModel::new(&market_store);
+        let req = DiscountFactorRequest::new(0, market_store.reference_date());
+        assert!((model.gen_df_data(&req)? - 1.0).abs() < 1e-12);
         Ok(())
     }
 }

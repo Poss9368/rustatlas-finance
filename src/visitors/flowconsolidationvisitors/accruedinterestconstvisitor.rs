@@ -1,5 +1,6 @@
 use crate::{
-    cashflows::traits::InterestAccrual, instruments::bonds::traits::InteresAccrualAtYieldRate, time::date::Date, utils::errors::Result, visitors::traits::ConstVisit
+    cashflows::traits::InterestAccrual, instruments::bonds::traits::AmortizedCostAccrual,
+    time::date::Date, utils::errors::Result, visitors::traits::ConstVisit,
 };
 use std::collections::BTreeMap;
 
@@ -64,10 +65,10 @@ pub fn get_accrued_amount<T: InterestAccrual>(
 /// ## AccruedAmountMapAtYieldRateConstVisitor
 /// This visitor calculates the accrued amount with YiledRate for a given set of instruments, starting from a given evaluation date.
 /// The result is a map with the date as the key and the accrued amount as the value.
-/// 
+///
 /// Parameters
 /// * `eval_date: Date` - The evaluation date.
-/// 
+///
 /// Output
 /// * `BTreeMap<Date, f64>` - A map with the date as the key and the accrued amount as the value.
 pub struct AccruedAmountMapAtYieldRateConstVisitor {
@@ -76,11 +77,13 @@ pub struct AccruedAmountMapAtYieldRateConstVisitor {
 
 impl AccruedAmountMapAtYieldRateConstVisitor {
     pub fn new(eval_date: Date) -> Self {
-        AccruedAmountMapAtYieldRateConstVisitor { eval_date: eval_date }
+        AccruedAmountMapAtYieldRateConstVisitor {
+            eval_date: eval_date,
+        }
     }
 }
 
-impl<T: InteresAccrualAtYieldRate> ConstVisit<&[T]> for AccruedAmountMapAtYieldRateConstVisitor {
+impl<T: AmortizedCostAccrual> ConstVisit<&[T]> for AccruedAmountMapAtYieldRateConstVisitor {
     type Output = Result<BTreeMap<Date, f64>>;
     fn visit(&self, inst: &&[T]) -> Self::Output {
         let map = get_accrued_amount_at_yield_rate(inst, self.eval_date)?;
@@ -91,7 +94,7 @@ impl<T: InteresAccrualAtYieldRate> ConstVisit<&[T]> for AccruedAmountMapAtYieldR
 /// ## get_accrued_amount_at_yield_rate
 /// Function to calculate the accrued amount with yiled rate for a given set of instruments, starting from a given evaluation date.
 /// The result is a map with the date as the key and the accrued amount as the value.
-pub fn get_accrued_amount_at_yield_rate<T: InteresAccrualAtYieldRate>(
+pub fn get_accrued_amount_at_yield_rate<T: AmortizedCostAccrual>(
     instruments: &[T],
     eval_date: Date,
 ) -> Result<BTreeMap<Date, f64>> {
@@ -127,7 +130,11 @@ mod tests {
             loandepos::instrument::Instrument,
         },
         rates::{enums::Compounding, interestrate::InterestRate},
-        time::{daycounter::DayCounter, enums::{Frequency, TimeUnit}, period::Period},
+        time::{
+            daycounter::DayCounter,
+            enums::{Frequency, TimeUnit},
+            period::Period,
+        },
         utils::errors::Result,
     };
 

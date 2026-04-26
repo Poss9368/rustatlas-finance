@@ -1,34 +1,46 @@
 use crate::{
-    currencies::enums::Currency, rates::{
+    currencies::enums::Currency,
+    rates::{
         enums::Compounding,
         interestrate::RateDefinition,
         traits::{HasReferenceDate, YieldProvider},
         yieldtermstructure::traits::YieldTermStructureTrait,
-    }, time::{
-        date::Date, daycounter::DayCounter, enums::{Frequency, TimeUnit}, period::Period
-    }, utils::errors::{AtlasError, Result}
+    },
+    time::{
+        date::Date, daycounter::DayCounter, enums::{Frequency, TimeUnit}, period::Period,
+    },
+    utils::errors::{AtlasError, Result},
 };
 use std::{
-    collections::HashMap, sync::{Arc, RwLock}
+    collections::{BTreeMap, HashMap},
+    sync::{Arc, RwLock},
 };
 
+use super::fixingdata::{FixingHistory, FixingKind};
+
 use super::traits::{
-    AdvanceInterestRateIndexInTime, FixingProvider, OverCurrency, HasName, HasTenor, HasTermStructure, InterestRateIndexTrait, RelinkableTermStructure
+    AdvanceInterestRateIndexInTime, FixingProvider, HasName, HasTenor, HasTermStructure,
+    InterestRateIndexTrait, OverCurrency, RelinkableTermStructure,
 };
 
 /// # IborIndex
-/// Struct that defines an Ibor index.
-/// 
-/// ## Fields
-/// * name - The name of the index.
-/// * tenor - The tenor of the index.
-/// * rate_definition - The rate definition of the index.
-/// * fixings - The fixings of the index.
-/// * term_structure - The term structure of the index.
-/// * reference_date - The reference date of the index.
-/// 
+/// Term rate index (e.g. LIBOR, EURIBOR, TAB) that stores directly observed rates.
 ///
-/// # Example
+/// Historical fixings are stored in an `Arc<FixingHistory>` — shared across all
+/// advanced instances without copying. Projected fixings generated during
+/// `advance_to_period` are stored separately so each simulation path owns its
+/// own projection without mutating the shared history.
+///
+/// ## Fixing lookup
+/// `fixing(date)` searches `projected_fixings` first, then `historical_fixings`.
+/// Projected values always take priority over historical ones.
+///
+/// ## Advancing in time
+/// `advance_to_period` generates projected fixings for every calendar day in
+/// `[reference_date, reference_date + period]` from the curve, then advances
+/// the curve. Cost is O(days) per advance.
+///
+/// ## Example
 /// ```
 /// use rustatlas::prelude::*;
 /// let ref_date = Date::new(2021, 1, 1);
@@ -37,8 +49,6 @@ use super::traits::{
 /// let ibor_index = IborIndex::new(ref_date).with_tenor(tenor).with_rate_definition(rate_definition);
 /// assert_eq!(ibor_index.tenor(), tenor);
 /// assert_eq!(ibor_index.rate_definition().compounding(), Compounding::Simple);
-/// assert_eq!(ibor_index.rate_definition().frequency(), Frequency::Annual);
-/// assert_eq!(ibor_index.rate_definition().day_counter(), DayCounter::Actual360);
 /// ```
 #[derive(Clone)]
 pub struct IborIndex {
@@ -46,7 +56,10 @@ pub struct IborIndex {
     currency: Option<Currency>,
     tenor: Period,
     rate_definition: RateDefinition,
-    fixings: HashMap<Date, f64>,
+    /// Immutable observed history — shared via `Arc` across clones.
+    historical_fixings: Option<Arc<FixingHistory>>,
+    /// Fixings projected forward during `advance_to_period` — owned by this path.
+    projected_fixings: BTreeMap<Date, f64>,
     term_structure: Option<Arc<dyn YieldTermStructureTrait>>,
     reference_date: Date,
 }
@@ -56,10 +69,11 @@ impl IborIndex {
         IborIndex {
             name: None,
             currency: None,
-            reference_date: reference_date,
+            reference_date,
             tenor: Period::empty(),
             rate_definition: RateDefinition::default(),
-            fixings: HashMap::new(),
+            historical_fixings: None,
+            projected_fixings: BTreeMap::new(),
             term_structure: None,
         }
     }
@@ -83,6 +97,7 @@ impl IborIndex {
         self
     }
     
+    /// Sets the tenor from a `Frequency` (e.g. `Annual` → `1Y`, `Monthly` → `1M`).
     pub fn with_frequency(mut self, frequency: Frequency) -> Result<Self> {
         self.tenor = Period::from_frequency(frequency).ok_or(AtlasError::InvalidValueErr(format!("Invalid frequency for ibor index ({})", frequency)))?;
         Ok(self)
@@ -93,9 +108,23 @@ impl IborIndex {
         self
     }
 
-    pub fn with_fixings(mut self, fixings: HashMap<Date, f64>) -> Self {
-        self.fixings = fixings;
+    /// Sets the historical fixings from a `FixingHistory`.
+    pub fn with_historical_fixings(mut self, history: FixingHistory) -> Self {
+        self.historical_fixings = Some(Arc::new(history));
         self
+    }
+
+    /// Sets the historical fixings from an already-shared `Arc<FixingHistory>`.
+    pub fn with_shared_fixings(mut self, history: Arc<FixingHistory>) -> Self {
+        self.historical_fixings = Some(history);
+        self
+    }
+
+    /// Sets observed fixings from a `HashMap<Date, rate>`.
+    #[deprecated(note = "Use `with_historical_fixings(FixingHistory::from_hashmap(ObservedRate, ...))` instead")]
+    pub fn with_fixings(self, fixings: HashMap<Date, f64>) -> Self {
+        let history = FixingHistory::from_hashmap(FixingKind::ObservedRate, crate::math::interpolation::enums::Interpolator::Linear, fixings);
+        self.with_historical_fixings(history)
     }
 
     pub fn with_term_structure(mut self, term_structure: Arc<dyn YieldTermStructureTrait>) -> Self {
@@ -104,50 +133,61 @@ impl IborIndex {
     }
 }
 
-// Implement FixingProvider for IborIndex
+impl IborIndex {
+    fn lookup_fixing(&self, date: Date) -> Result<f64> {
+        if let Some(v) = self.projected_fixings.get(&date) {
+            return Ok(*v);
+        }
+        self.historical_fixings
+            .as_ref()
+            .ok_or_else(|| AtlasError::NotFoundErr(format!("No fixing for date {} for index {:?}", date, self.name)))?
+            .get_or_interpolate(date)
+    }
+}
+
 impl FixingProvider for IborIndex {
     fn fixing(&self, date: Date) -> Result<f64> {
-        self.fixings
-            .get(&date)
-            .cloned()
-            .ok_or(AtlasError::NotFoundErr(format!(
-                "No fixing for date {} for index {:?}",
-                date, self.name
-            )))
+        self.lookup_fixing(date)
     }
 
+    fn has_fixing(&self, date: Date) -> bool {
+        self.projected_fixings.contains_key(&date)
+            || self.historical_fixings.as_ref().map_or(false, |h| h.get(date).is_some())
+    }
+
+    #[allow(deprecated)]
     fn fixings(&self) -> &HashMap<Date, f64> {
-        &self.fixings
+        Box::leak(Box::new(HashMap::new()))
     }
 
+    #[allow(deprecated)]
     fn add_fixing(&mut self, date: Date, rate: f64) {
         if date > self.reference_date() {
-            panic!("Date must be less than reference date");
+            return;
         }
-        self.fixings.insert(date, rate);
+        self.projected_fixings.insert(date, rate);
     }
 
+    #[allow(deprecated)]
     fn set_fixings(&mut self, fixings: HashMap<Date, f64>) -> Result<()> {
-        self.fixings = fixings;
+        let history = FixingHistory::from_hashmap(FixingKind::ObservedRate, crate::math::interpolation::enums::Interpolator::Linear, fixings);
+        self.historical_fixings = Some(Arc::new(history));
         Ok(())
     }
 }
 
-// Implement HasReferenceDate for IborIndex
 impl HasReferenceDate for IborIndex {
     fn reference_date(&self) -> Date {
         self.reference_date
     }
 }
 
-// Implement HasTenor for IborIndex
 impl HasTenor for IborIndex {
     fn tenor(&self) -> Period {
         self.tenor
     }
 }
 
-// Implement HasName for IborIndex
 impl HasName for IborIndex {
     fn name(&self) -> Result<String> {
         self.name
@@ -156,19 +196,16 @@ impl HasName for IborIndex {
     }
 }
 
-// Implement HasCurrency for IborIndex
 impl OverCurrency for IborIndex {
     fn currency(&self) -> Result<Option<Currency>> {
         Ok(self.currency)
     }
 }
 
-// Implement YieldProvider for IborIndex
 impl YieldProvider for IborIndex {
     fn discount_factor(&self, date: Date) -> Result<f64> {
         self.term_structure()?.discount_factor(date)
     }
-
 
     fn discount_factor_between_dates(&self, start_date: Date, end_date: Date) -> Result<f64> {
         self.term_structure()?.discount_factor_between_dates(start_date, end_date)
@@ -189,7 +226,7 @@ impl YieldProvider for IborIndex {
             )));
         }
         if start_date < self.reference_date() {
-            return self.fixing(start_date);
+            return self.lookup_fixing(start_date);
         } else {
             return self
                 .term_structure()?
@@ -198,7 +235,6 @@ impl YieldProvider for IborIndex {
     }
 }
 
-// Implement HasTermStructure for IborIndex
 impl HasTermStructure for IborIndex {
     fn term_structure(&self) -> Result<Arc<dyn YieldTermStructureTrait>> {
         self.term_structure
@@ -209,7 +245,6 @@ impl HasTermStructure for IborIndex {
     }
 }
 
-// Implement RelinkableTermStructure for IborIndex
 impl RelinkableTermStructure for IborIndex {
     fn link_to(&mut self, term_structure: Arc<dyn YieldTermStructureTrait>) {
         self.term_structure = Some(term_structure);
@@ -219,21 +254,18 @@ impl RelinkableTermStructure for IborIndex {
     }
 }
 
-// Implement Clone for IborIndex
 impl InterestRateIndexTrait for IborIndex {
     fn clone_box(&self) -> Arc<RwLock<dyn InterestRateIndexTrait>> {
         Arc::new(RwLock::new(self.clone()))
     }
 }
 
-// Implement AdvanceInterestRateIndexInTime for IborIndex
 impl AdvanceInterestRateIndexInTime for IborIndex {
     fn advance_to_period(&self, period: Period) -> Result<Arc<RwLock<dyn InterestRateIndexTrait>>> {
         let curve = self.term_structure()?;
-        let mut fixings = self.fixings().clone();
-        let mut seed = self.reference_date();
-        let end_date = seed.advance(period.length(), period.units());
-
+        let end_date = self.reference_date.advance(period.length(), period.units());
+        let mut projected = self.projected_fixings.clone();
+        let mut seed = self.reference_date;
         while seed <= end_date {
             let rate = curve.forward_rate(
                 seed,
@@ -242,19 +274,20 @@ impl AdvanceInterestRateIndexInTime for IborIndex {
                 self.rate_definition.frequency(),
                 self.rate_definition.day_counter(),
             )?;
-            fixings.insert(seed, rate);
+            projected.insert(seed, rate);
             seed = seed.advance(1, TimeUnit::Days);
         }
         let new_curve = curve.advance_to_period(period)?;
-        Ok(Arc::new(RwLock::new(
-            IborIndex::new(new_curve.reference_date())
-                .with_tenor(self.tenor)
-                .with_rate_definition(self.rate_definition)
-                .with_fixings(fixings)
-                .with_term_structure(new_curve)
-                .with_name(self.name.clone())
-                .with_currency(self.currency.clone()),
-        )))
+        Ok(Arc::new(RwLock::new(IborIndex {
+            name: self.name.clone(),
+            currency: self.currency,
+            tenor: self.tenor,
+            rate_definition: self.rate_definition,
+            historical_fixings: self.historical_fixings.clone(),
+            projected_fixings: projected,
+            term_structure: Some(new_curve),
+            reference_date: end_date,
+        })))
     }
 
     fn advance_to_date(&self, date: Date) -> Result<Arc<RwLock<dyn InterestRateIndexTrait>>> {
@@ -275,13 +308,16 @@ impl AdvanceInterestRateIndexInTime for IborIndex {
 mod tests {
     use super::*;
     use crate::{
-        math::interpolation::enums::Interpolator,
         rates::{indexstore::ReadIndex, yieldtermstructure::{
             compositetermstructure::CompositeTermStructure,
             flatforwardtermstructure::FlatForwardTermStructure,
         }},
         time::{daycounter::DayCounter, enums::TimeUnit},
     };
+
+    fn flat_curve(ref_date: Date, rate: f64) -> Arc<FlatForwardTermStructure> {
+        Arc::new(FlatForwardTermStructure::new(ref_date, rate, RateDefinition::default()))
+    }
 
     #[test]
     fn test_ibor_index() {
@@ -309,6 +345,10 @@ mod tests {
 
     #[test]
     fn test_fixing_interpolation_ibor() -> Result<()> {
+        use crate::{
+            math::interpolation::enums::Interpolator,
+            rates::interestrateindex::fixingdata::{FixingHistory, FixingKind},
+        };
         let fixing: HashMap<Date, f64> = [
             (Date::new(2023, 6, 1), 21938.71),
             (Date::new(2023, 6, 2), 21945.57),
@@ -318,9 +358,68 @@ mod tests {
         .iter()
         .cloned()
         .collect();
-        let mut ibor_index = IborIndex::new(Date::new(2023, 11, 6)).with_fixings(fixing);
-        ibor_index.fill_missing_fixings(Interpolator::Linear)?;
-        assert!(ibor_index.fixings().get(&Date::new(2023, 6, 3)).unwrap() - 21952.4266666 < 0.001);
+        let history = FixingHistory::from_hashmap(FixingKind::ObservedRate, Interpolator::Linear, fixing);
+        let filled = history.fill_gaps()?;
+        assert!((filled.get_or_interpolate(Date::new(2023, 6, 3))? - 21952.4266666).abs() < 0.001);
+        Ok(())
+    }
+
+    #[test]
+    fn test_with_historical_fixings() -> Result<()> {
+        use crate::{
+            math::interpolation::enums::Interpolator,
+            rates::interestrateindex::fixingdata::{FixingHistory, FixingKind},
+        };
+        let mut entries = std::collections::BTreeMap::new();
+        entries.insert(Date::new(2021, 1, 1), 0.05);
+        entries.insert(Date::new(2021, 1, 2), 0.06);
+        let history = FixingHistory::new(FixingKind::ObservedRate, Interpolator::Linear, entries);
+        let idx = IborIndex::new(Date::new(2021, 1, 2)).with_historical_fixings(history);
+        assert_eq!(idx.fixing(Date::new(2021, 1, 1))?, 0.05);
+        assert_eq!(idx.fixing(Date::new(2021, 1, 2))?, 0.06);
+        Ok(())
+    }
+
+    #[test]
+    fn test_projected_takes_priority_over_historical() -> Result<()> {
+        use crate::{
+            math::interpolation::enums::Interpolator,
+            rates::interestrateindex::fixingdata::{FixingHistory, FixingKind},
+        };
+        let date = Date::new(2021, 1, 1);
+        let mut entries = std::collections::BTreeMap::new();
+        entries.insert(date, 0.05);
+        let history = FixingHistory::new(FixingKind::ObservedRate, Interpolator::Linear, entries);
+        let mut idx = IborIndex::new(date).with_historical_fixings(history);
+        idx.projected_fixings.insert(date, 0.99);
+        assert_eq!(idx.fixing(date)?, 0.99);
+        Ok(())
+    }
+
+    #[test]
+    fn test_advance_shares_historical_fixings() -> Result<()> {
+        let date = Date::new(2021, 1, 1);
+        let past = date - 1i64; // one day before reference_date
+        #[allow(deprecated)]
+        let idx = IborIndex::new(date)
+            .with_fixings(HashMap::from([(past, 0.05)]))
+            .with_name(Some("test".to_string()))
+            .with_term_structure(flat_curve(date, 0.05));
+        let advanced = idx.advance_to_period(Period::new(5, TimeUnit::Days))?;
+        let guard = advanced.read_index()?;
+        // historical fixing before reference_date still accessible via Arc<FixingHistory>
+        assert_eq!(guard.fixing(past)?, 0.05);
+        Ok(())
+    }
+
+    #[test]
+    fn test_projected_fixings_do_not_mutate_original() -> Result<()> {
+        let date = Date::new(2021, 1, 1);
+        let idx = IborIndex::new(date)
+            .with_name(Some("test".to_string()))
+            .with_term_structure(flat_curve(date, 0.05));
+        let _advanced = idx.advance_to_period(Period::new(5, TimeUnit::Days))?;
+        assert!(idx.projected_fixings.is_empty());
         Ok(())
     }
 

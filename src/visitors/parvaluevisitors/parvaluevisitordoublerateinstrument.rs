@@ -1,6 +1,10 @@
 use crate::{
-    cashflows::{cashflow::Cashflow, simplecashflow::SimpleCashflow, traits::Payable},
-    core::traits::{HasCurrency, HasDiscountCurveId},
+    cashflows::{
+        cashflow::Cashflow,
+        simplecashflow::SimpleCashflow,
+        traits::{HasDiscountCurveId, Payable},
+    },
+    core::traits::HasCurrency,
     instruments::loandepos::doublerateinstrument::DoubleRateInstrument,
     math::solver::{brentroot::BrentRoot, traits::CostFunction},
     utils::errors::Result,

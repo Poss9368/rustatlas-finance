@@ -18,16 +18,22 @@ use crate::{
 use std::collections::HashSet;
 
 /// # Calendar
-/// A calendar.
+/// Enum wrapping all supported calendar implementations.
 ///
-/// ## Enums
-/// * `NullCalendar` - A calendar that considers all days as business days.
-/// * `WeekendsOnly` - A calendar that considers only weekends as business days.
-/// * `TARGET` - A calendar that considers only TARGET business days as business days.
-/// * `UnitedStates` - A calendar for the United States.
-/// * `Brazil` - A calendar for Brazil.
-/// * `Chile` - A calendar for Chile.
-/// * `Composite` - A composite calendar that combines multiple calendars.
+/// Delegates all `ImplCalendar` / `IsCalendar` operations to the inner calendar.
+/// The `Composite` variant combines two calendars: a date is a business day only
+/// if it is a business day in **both** constituent calendars.
+///
+/// ## Variants
+/// * `NullCalendar` — All days are business days.
+/// * `WeekendsOnly` — Weekends are non-business days; no holidays.
+/// * `TARGET` — Trans-European Automated Real-time Gross settlement Express Transfer calendar.
+/// * `UnitedStates` — United States calendar (multiple market variants).
+/// * `Brazil` — Brazil calendar (Settlement / Exchange variants).
+/// * `Chile` — Chile calendar (SSE variant).
+/// * `Mexico` — Mexico calendar (BMV variant).
+/// * `Colombia` — Colombia calendar (BVC variant).
+/// * `Composite` — Union of two calendars (both must be business days).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Calendar {
     NullCalendar(NullCalendar),

@@ -1,6 +1,6 @@
 use crate::{
     cashflows::{cashflow::Cashflow, traits::Payable},
-    instruments::bonds::traits::InteresAccrualAtYieldRate,
+    instruments::bonds::traits::AmortizedCostAccrual,
     time::{date::Date, enums::TimeUnit, period::Period},
     utils::errors::Result,
     visitors::traits::{ConstVisit, HasCashflows},
@@ -92,7 +92,7 @@ impl RedemptionMapAtYieldRateConstVisitor {
     }
 }
 
-impl<T: InteresAccrualAtYieldRate> ConstVisit<&[T]> for RedemptionMapAtYieldRateConstVisitor {
+impl<T: AmortizedCostAccrual> ConstVisit<&[T]> for RedemptionMapAtYieldRateConstVisitor {
     type Output = Result<BTreeMap<Date, f64>>;
     fn visit(&self, inst: &&[T]) -> Self::Output {
         let mut map = get_redemption_map_at_yield_rate(inst)?;
@@ -104,7 +104,7 @@ impl<T: InteresAccrualAtYieldRate> ConstVisit<&[T]> for RedemptionMapAtYieldRate
 /// ## get_redemptions_at_yield_rate
 /// Function to calculate the redemptions for a given set of instruments, starting from a given evaluation date.
 /// The result is a map with the date as the key and the redemption as the value.
-pub fn get_redemption_map_at_yield_rate<T: InteresAccrualAtYieldRate>(
+pub fn get_redemption_map_at_yield_rate<T: AmortizedCostAccrual>(
     instruments: &[T],
 ) -> Result<BTreeMap<Date, f64>> {
     let mut redemption = BTreeMap::new();
@@ -116,14 +116,14 @@ pub fn get_redemption_map_at_yield_rate<T: InteresAccrualAtYieldRate>(
             let next_clean_price = inst.clean_price(start_date + Period::new(1, TimeUnit::Days))?;
             if next_clean_price.abs() < actual_clean_price.abs() {
                 let entry: &mut f64 = redemption.entry(start_date).or_insert(0.0);
-                *entry += actual_clean_price- next_clean_price;
+                *entry += actual_clean_price - next_clean_price;
             }
             actual_clean_price = next_clean_price;
             start_date = start_date + Period::new(1, TimeUnit::Days);
         }
         Ok(())
     });
-    
+
     Ok(redemption)
 }
 

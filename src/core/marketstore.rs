@@ -6,7 +6,12 @@ use core::fmt;
 use std::sync::{Arc, RwLock};
 
 use crate::{
+    core::{
+        marketdataprovider::MarketDataProvider,
+        meta::{DiscountFactorRequest, ExchangeRateRequest, ForwardRateRequest},
+    },
     currencies::{
+        exchangerategeneration::ExchangeGenerationMethod,
         exchangeratestore::ExchangeRateStore,
         traits::{AdvanceExchangeRateStoreInTime, CurrencyDetails},
     },
@@ -150,6 +155,42 @@ impl MarketStore {
     pub fn get_pillar_dates(&self, id: usize) -> Result<Vec<Date>> {
         self.index_store.get_pillar_dates(id)
     }
+
+    /// Returns the exchange rate between two currencies at a given date,
+    /// handling spot, forward and historical cases.
+    pub fn currency_parity(
+        &self,
+        first_currency: Currency,
+        second_currency: Currency,
+        date: Date,
+        history: bool,
+    ) -> Result<f64> {
+        if first_currency == second_currency {
+            return Ok(1.0);
+        }
+        let spot = self
+            .exchange_rate_store
+            .get_exchange_rate(first_currency, second_currency)?;
+
+        if date == self.reference_date {
+            return Ok(spot);
+        }
+        if date > self.reference_date {
+            let forecast_factor = self
+                .index_store
+                .currency_forescast_factor(first_currency, second_currency, date)?;
+            return Ok(spot * forecast_factor);
+        }
+        // date < reference_date
+        if history {
+            return self
+                .exchange_rate_store
+                .get_exchange_rate_history(first_currency, second_currency, date);
+        }
+        Err(AtlasError::InvalidValueErr(
+            "Date is before reference date".to_string(),
+        ))
+    }
 }
 
 // Implement HasReferenceDate for MarketStore
@@ -264,15 +305,158 @@ impl fmt::Display for MarketStore {
     }
 }
 
+impl MarketDataProvider for MarketStore {
+    fn local_currency(&self) -> Currency {
+        self.local_currency
+    }
+
+    fn discount_factor(&self, req: &DiscountFactorRequest) -> Result<f64> {
+        let date = req.date();
+        let ref_date = self.reference_date;
+
+        if ref_date > date {
+            return Ok(0.0);
+        }
+        if ref_date == date {
+            return Ok(1.0);
+        }
+
+        let index = self.get_index(req.provider_id())?;
+        let curve = index.read_index()?.term_structure()?;
+        let df = curve.discount_factor(date)?;
+
+        let currency_forecast_factor = match req.discount_currency() {
+            Some(currency) => match index.read_index()?.currency()? {
+                Some(index_currency) => self
+                    .index_store
+                    .currency_forescast_factor(index_currency, currency, date)?,
+                None => 1.0,
+            },
+            None => 1.0,
+        };
+
+        Ok(df * currency_forecast_factor)
+    }
+
+    fn forward_rate(&self, req: &ForwardRateRequest) -> Result<f64> {
+        let ref_date = self.reference_date;
+        if req.end_date() <= ref_date {
+            return Ok(0.0);
+        }
+        let index = self.get_index(req.provider_id())?;
+        let index_guard = index.read_index()?;
+        index_guard.forward_rate(
+            req.start_date(),
+            req.end_date(),
+            req.compounding(),
+            req.frequency(),
+            req.day_counter(),
+        )
+    }
+
+    fn exchange_rate(&self, req: &ExchangeRateRequest) -> Result<f64> {
+        let first_ccy = req.first_currency();
+        let second_ccy = req
+            .second_currency()
+            .unwrap_or_else(|| self.local_currency);
+
+        if first_ccy == second_ccy {
+            return Ok(1.0);
+        }
+
+        match req.generation_method() {
+            Some(ExchangeGenerationMethod::SingleDate(single)) => {
+                self.currency_parity(first_ccy, second_ccy, single.date(), false)
+            }
+            Some(ExchangeGenerationMethod::DateWindow(window)) => {
+                let total = window
+                    .date_window()
+                    .iter()
+                    .map(|date| self.currency_parity(first_ccy, second_ccy, *date, true))
+                    .collect::<Result<Vec<f64>>>()?
+                    .into_iter()
+                    .sum::<f64>();
+                Ok(total / window.number_of_dates() as f64)
+            }
+            Some(ExchangeGenerationMethod::Triangulation(tri)) => {
+                let pivot = tri.triangulation_curency();
+                let first = self.currency_parity(first_ccy, pivot, tri.first_date(), true)?;
+                let second = self.currency_parity(second_ccy, pivot, tri.second_date(), true)?;
+                Ok(first / second)
+            }
+            None => self
+                .exchange_rate_store
+                .get_exchange_rate(first_ccy, second_ccy),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        core::meta::{DiscountFactorRequest, ExchangeRateRequest, ForwardRateRequest},
+        currencies::exchangerategeneration::{DateWindow, ExchangeGenerationMethod, Triangulation},
+        rates::{
+            enums::Compounding,
+            interestrate::RateDefinition,
+            interestrateindex::iborindex::IborIndex,
+            traits::HasReferenceDate,
+            yieldtermstructure::flatforwardtermstructure::FlatForwardTermStructure,
+        },
+        time::{
+            daycounter::DayCounter,
+            enums::{Frequency, TimeUnit},
+            period::Period,
+        },
+        utils::errors::Result,
+    };
 
     fn setup_market_store() -> MarketStore {
         let reference_date = Date::new(2024, 1, 1);
         let local_currency = Currency::USD;
         MarketStore::new(reference_date, local_currency)
     }
+
+    /// Builds a MarketStore with one flat-forward curve at `rate` registered at `curve_id`,
+    /// and USD/EUR spot rate of 1.1 with a forward curve.
+    fn setup_full_market_store() -> Result<MarketStore> {
+        let ref_date = Date::new(2024, 1, 1);
+        let mut ms = MarketStore::new(ref_date, Currency::USD);
+
+        let curve = Arc::new(FlatForwardTermStructure::new(
+            ref_date,
+            0.05,
+            RateDefinition::default(),
+        ));
+        let index = IborIndex::new(ref_date)
+            .with_term_structure(curve)
+            .with_frequency(Frequency::Annual)?
+            .with_currency(Some(Currency::USD))
+            .with_name(Some("usd_curve".to_string()));
+        ms.mut_index_store().add_index(0, Arc::new(RwLock::new(index)))?;
+        ms.mut_index_store().add_currency_curve(Currency::USD, 0);
+
+        let eur_curve = Arc::new(FlatForwardTermStructure::new(
+            ref_date,
+            0.03,
+            RateDefinition::default(),
+        ));
+        let eur_index = IborIndex::new(ref_date)
+            .with_term_structure(eur_curve)
+            .with_frequency(Frequency::Annual)?
+            .with_currency(Some(Currency::EUR))
+            .with_name(Some("eur_curve".to_string()));
+        ms.mut_index_store().add_index(1, Arc::new(RwLock::new(eur_index)))?;
+        ms.mut_index_store().add_currency_curve(Currency::EUR, 1);
+
+        ms.mut_exchange_rate_store().add_exchange_rate(Currency::USD, Currency::EUR, 1.1);
+        ms.mut_exchange_rate_store().add_exchange_rate_history(Currency::USD, Currency::EUR, ref_date - 1, 1.05);
+
+        Ok(ms)
+    }
+
+    // --- existing tests ---
 
     #[test]
     fn test_new_market_store() {
@@ -287,7 +471,6 @@ mod tests {
     #[test]
     fn test_get_exchange_rate_local_currency() {
         let mut market_store = setup_market_store();
-        // Add a fake exchange rate for testing
         market_store
             .mut_exchange_rate_store()
             .add_exchange_rate(Currency::USD, Currency::EUR, 1.1);
@@ -349,5 +532,214 @@ mod tests {
         assert!(output.contains("MarketStore features"));
         assert!(output.contains("Reference Date"));
         assert!(output.contains("Currency"));
+    }
+
+    // --- MarketDataProvider trait tests ---
+
+    #[test]
+    fn test_provider_local_currency() -> Result<()> {
+        let ms = setup_full_market_store()?;
+        let provider: &dyn MarketDataProvider = &ms;
+        assert_eq!(provider.local_currency(), Currency::USD);
+        Ok(())
+    }
+
+    #[test]
+    fn test_provider_reference_date() -> Result<()> {
+        let ms = setup_full_market_store()?;
+        let provider: &dyn MarketDataProvider = &ms;
+        assert_eq!(provider.reference_date(), Date::new(2024, 1, 1));
+        Ok(())
+    }
+
+    #[test]
+    fn test_provider_discount_factor_at_reference_date() -> Result<()> {
+        let ms = setup_full_market_store()?;
+        let provider: &dyn MarketDataProvider = &ms;
+        let req = DiscountFactorRequest::new(0, ms.reference_date());
+        assert!((provider.discount_factor(&req)? - 1.0).abs() < 1e-12);
+        Ok(())
+    }
+
+    #[test]
+    fn test_provider_discount_factor_before_reference_date() -> Result<()> {
+        let ms = setup_full_market_store()?;
+        let provider: &dyn MarketDataProvider = &ms;
+        let past = ms.reference_date() - Period::new(1, TimeUnit::Days);
+        let req = DiscountFactorRequest::new(0, past);
+        assert_eq!(provider.discount_factor(&req)?, 0.0);
+        Ok(())
+    }
+
+    #[test]
+    fn test_provider_discount_factor_future() -> Result<()> {
+        let ms = setup_full_market_store()?;
+        let provider: &dyn MarketDataProvider = &ms;
+        let future = ms.reference_date() + Period::new(1, TimeUnit::Years);
+        let req = DiscountFactorRequest::new(0, future);
+        let df = provider.discount_factor(&req)?;
+        assert!(df > 0.0 && df < 1.0);
+        Ok(())
+    }
+
+    #[test]
+    fn test_provider_discount_factor_missing_curve_fails() -> Result<()> {
+        let ms = setup_full_market_store()?;
+        let provider: &dyn MarketDataProvider = &ms;
+        let future = ms.reference_date() + Period::new(1, TimeUnit::Years);
+        let req = DiscountFactorRequest::new(99, future); // non-existent curve
+        assert!(provider.discount_factor(&req).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_provider_forward_rate_expired_returns_zero() -> Result<()> {
+        let ms = setup_full_market_store()?;
+        let provider: &dyn MarketDataProvider = &ms;
+        let past = ms.reference_date() - Period::new(1, TimeUnit::Years);
+        let req = ForwardRateRequest::new(
+            0,
+            past,
+            ms.reference_date() - Period::new(1, TimeUnit::Days),
+            Compounding::Simple,
+            Frequency::Annual,
+            DayCounter::Actual360,
+        );
+        assert_eq!(provider.forward_rate(&req)?, 0.0);
+        Ok(())
+    }
+
+    #[test]
+    fn test_provider_forward_rate_future() -> Result<()> {
+        let ms = setup_full_market_store()?;
+        let provider: &dyn MarketDataProvider = &ms;
+        let start = ms.reference_date() + Period::new(1, TimeUnit::Years);
+        let end = ms.reference_date() + Period::new(2, TimeUnit::Years);
+        let req = ForwardRateRequest::new(
+            0,
+            start,
+            end,
+            Compounding::Simple,
+            Frequency::Annual,
+            DayCounter::Actual360,
+        );
+        let fwd = provider.forward_rate(&req)?;
+        assert!(fwd > 0.0);
+        Ok(())
+    }
+
+    #[test]
+    fn test_provider_exchange_rate_same_currency() -> Result<()> {
+        let ms = setup_full_market_store()?;
+        let provider: &dyn MarketDataProvider = &ms;
+        let req = ExchangeRateRequest::new(Currency::USD, Some(Currency::USD), None);
+        assert!((provider.exchange_rate(&req)? - 1.0).abs() < 1e-12);
+        Ok(())
+    }
+
+    #[test]
+    fn test_provider_exchange_rate_defaults_to_local_currency() -> Result<()> {
+        let ms = setup_full_market_store()?;
+        let provider: &dyn MarketDataProvider = &ms;
+        // No second currency → should use local_currency (USD), so USD/USD = 1.0
+        let req = ExchangeRateRequest::new(Currency::USD, None, None);
+        assert!((provider.exchange_rate(&req)? - 1.0).abs() < 1e-12);
+        Ok(())
+    }
+
+    #[test]
+    fn test_provider_exchange_rate_spot() -> Result<()> {
+        let ms = setup_full_market_store()?;
+        let provider: &dyn MarketDataProvider = &ms;
+        let req = ExchangeRateRequest::new(Currency::USD, Some(Currency::EUR), None);
+        assert!((provider.exchange_rate(&req)? - 1.1).abs() < 1e-8);
+        Ok(())
+    }
+
+    #[test]
+    fn test_provider_exchange_rate_single_date_at_reference() -> Result<()> {
+        let ms = setup_full_market_store()?;
+        let provider: &dyn MarketDataProvider = &ms;
+        let req = ExchangeRateRequest::new(Currency::USD, Some(Currency::EUR), Some(ms.reference_date()));
+        assert!((provider.exchange_rate(&req)? - 1.1).abs() < 1e-8);
+        Ok(())
+    }
+
+    #[test]
+    fn test_provider_exchange_rate_single_date_past_fails() -> Result<()> {
+        let ms = setup_full_market_store()?;
+        let provider: &dyn MarketDataProvider = &ms;
+        // Past date with history=false should fail
+        let past = ms.reference_date() - Period::new(1, TimeUnit::Days);
+        let req = ExchangeRateRequest::new(Currency::USD, Some(Currency::EUR), Some(past));
+        assert!(provider.exchange_rate(&req).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_provider_exchange_rate_window_average() -> Result<()> {
+        let ms = setup_full_market_store()?;
+        let provider: &dyn MarketDataProvider = &ms;
+        // Window with reference_date and ref_date-1 (historical)
+        let method = ExchangeGenerationMethod::DateWindow(DateWindow::new(vec![
+            ms.reference_date(),
+            ms.reference_date() - 1,
+        ]));
+        let req = ExchangeRateRequest::new_with_method(Currency::USD, Some(Currency::EUR), Some(method));
+        let avg = provider.exchange_rate(&req)?;
+        // Average of 1.1 (spot at ref_date) and 1.05 (history at ref_date-1)
+        assert!((avg - (1.1 + 1.05) / 2.0).abs() < 1e-8);
+        Ok(())
+    }
+
+    #[test]
+    fn test_provider_exchange_rate_triangulation() -> Result<()> {
+        let ref_date = Date::new(2024, 1, 1);
+        let mut ms = MarketStore::new(ref_date, Currency::USD);
+        ms.mut_exchange_rate_store().add_exchange_rate(Currency::USD, Currency::EUR, 1.1);
+        ms.mut_exchange_rate_store().add_exchange_rate(Currency::GBP, Currency::EUR, 1.2);
+        ms.mut_exchange_rate_store().add_exchange_rate_history(Currency::USD, Currency::EUR, ref_date - 1, 1.1);
+        ms.mut_exchange_rate_store().add_exchange_rate_history(Currency::GBP, Currency::EUR, ref_date - 1, 1.2);
+
+        let provider: &dyn MarketDataProvider = &ms;
+        let method = ExchangeGenerationMethod::Triangulation(Triangulation::new(
+            Currency::EUR,
+            ref_date - 1,
+            ref_date - 1,
+        ));
+        let req = ExchangeRateRequest::new_with_method(Currency::USD, Some(Currency::GBP), Some(method));
+        let rate = provider.exchange_rate(&req)?;
+        // USD/EUR / GBP/EUR = 1.1 / 1.2
+        assert!((rate - 1.1 / 1.2).abs() < 1e-8);
+        Ok(())
+    }
+
+    #[test]
+    fn test_provider_usable_as_dyn_trait() -> Result<()> {
+        // Verifies that MarketStore can be passed as &dyn MarketDataProvider
+        // and that all three methods work through the trait object.
+        let ms = setup_full_market_store()?;
+        let provider: &dyn MarketDataProvider = &ms;
+
+        assert_eq!(provider.reference_date(), ms.reference_date());
+        assert_eq!(provider.local_currency(), ms.local_currency());
+
+        let df_req = DiscountFactorRequest::new(0, ms.reference_date() + Period::new(1, TimeUnit::Years));
+        assert!(provider.discount_factor(&df_req)? > 0.0);
+
+        let fwd_req = ForwardRateRequest::new(
+            0,
+            ms.reference_date(),
+            ms.reference_date() + Period::new(1, TimeUnit::Years),
+            Compounding::Simple,
+            Frequency::Annual,
+            DayCounter::Actual360,
+        );
+        assert!(provider.forward_rate(&fwd_req)? > 0.0);
+
+        let fx_req = ExchangeRateRequest::new(Currency::USD, Some(Currency::EUR), None);
+        assert!(provider.exchange_rate(&fx_req)? > 0.0);
+
+        Ok(())
     }
 }

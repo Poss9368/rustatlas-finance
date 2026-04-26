@@ -1,18 +1,25 @@
-use crate::{cashflows::{cashflow::Cashflow, traits::Payable}, instruments::bonds::traits::InteresAccrualAtYieldRate, time::{date::Date, enums::TimeUnit, period::Period}, utils::errors::Result, visitors::traits::{ConstVisit, HasCashflows}};
+use crate::{
+    cashflows::{cashflow::Cashflow, traits::Payable},
+    instruments::bonds::traits::AmortizedCostAccrual,
+    time::{date::Date, enums::TimeUnit, period::Period},
+    utils::errors::Result,
+    visitors::traits::{ConstVisit, HasCashflows},
+};
 use std::collections::BTreeMap;
-
 
 /// ## InterestPaymentMapConstVisitor
 /// This visitor calculates the interest payment map for a given set of instruments, starting from a given evaluation date.
 /// The result is a map with the date as the key and the interest payment as the value.
-/// 
+///
 pub struct InterestPaymentMapConstVisitor {
     eval_date: Date,
 }
 
 impl InterestPaymentMapConstVisitor {
     pub fn new(eval_date: Date) -> Self {
-        InterestPaymentMapConstVisitor { eval_date: eval_date }
+        InterestPaymentMapConstVisitor {
+            eval_date: eval_date,
+        }
     }
 }
 
@@ -23,7 +30,6 @@ impl<T: HasCashflows> ConstVisit<&[T]> for InterestPaymentMapConstVisitor {
         Ok(map)
     }
 }
-
 
 /// ## get_interest_payment_map
 /// Function to calculate the interest payment map for a given set of instruments, starting from a given evaluation date.
@@ -68,15 +74,14 @@ pub fn get_interest_payment_map<T: HasCashflows>(
     Ok(redemptions)
 }
 
-
 /// ## InterestPaymentMapAtYieldRateConstVisitor
 /// This visitor calculates the interest payment map for a given set of instruments, starting from a given evaluation date.
 /// The result is a map with the date as the key and the interest payment as the value.
 /// It is used to calculate the interest payment map at the yield rate.
-/// 
+///
 /// Parameters
 ///   * `eval_date: Date` - The evaluation date.
-/// 
+///
 /// Output
 ///  * `BTreeMap<Date, f64>` - A map with the date as the key and the cupon interest as the value.
 pub struct InterestPaymentMapAtYieldRateConstVisitor {
@@ -85,11 +90,13 @@ pub struct InterestPaymentMapAtYieldRateConstVisitor {
 
 impl InterestPaymentMapAtYieldRateConstVisitor {
     pub fn new(eval_date: Date) -> Self {
-        InterestPaymentMapAtYieldRateConstVisitor { eval_date: eval_date }
+        InterestPaymentMapAtYieldRateConstVisitor {
+            eval_date: eval_date,
+        }
     }
 }
 
-impl<T: InteresAccrualAtYieldRate> ConstVisit<&[T]> for InterestPaymentMapAtYieldRateConstVisitor {
+impl<T: AmortizedCostAccrual> ConstVisit<&[T]> for InterestPaymentMapAtYieldRateConstVisitor {
     type Output = Result<BTreeMap<Date, f64>>;
     fn visit(&self, inst: &&[T]) -> Self::Output {
         let mut map = get_interest_payment_map_at_yield_rate(inst)?;
@@ -101,7 +108,7 @@ impl<T: InteresAccrualAtYieldRate> ConstVisit<&[T]> for InterestPaymentMapAtYiel
 /// ## get_interest_payment_map_at_yield_rate
 /// Function to calculate the interest payment map for a given set of instruments, starting from a given evaluation date.
 /// The result is a map with the date as the key and the interest payment as the value.
-pub fn get_interest_payment_map_at_yield_rate<T: InteresAccrualAtYieldRate>(
+pub fn get_interest_payment_map_at_yield_rate<T: AmortizedCostAccrual>(
     instruments: &[T],
 ) -> Result<BTreeMap<Date, f64>> {
     let mut redemption = BTreeMap::new();
@@ -109,20 +116,34 @@ pub fn get_interest_payment_map_at_yield_rate<T: InteresAccrualAtYieldRate>(
         let mut start_date = inst.accrual_start_date()? + Period::new(1, TimeUnit::Days);
         let end_date = inst.accrual_end_date()?;
         while start_date <= end_date {
-            let notional_cupon_amount = inst.interest_cupon_amount(start_date)?;
+            let notional_cupon_amount = inst.interest_coupon_amount(start_date)?;
             let entry = redemption.entry(start_date).or_insert(0.0);
             *entry += notional_cupon_amount;
             start_date = start_date + Period::new(1, TimeUnit::Days);
         }
         Ok(())
     });
-    
+
     Ok(redemption)
 }
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{cashflows::side::Side, currencies::enums::Currency, instruments::{constructors::makefixedrateinstrument::MakeFixedRateInstrument, loandepos::instrument::Instrument}, rates::{enums::Compounding, interestrate::InterestRate}, time::{daycounter::DayCounter, enums::{Frequency, TimeUnit}, period::Period}, utils::errors::Result};
+    use crate::{
+        cashflows::side::Side,
+        currencies::enums::Currency,
+        instruments::{
+            constructors::makefixedrateinstrument::MakeFixedRateInstrument,
+            loandepos::instrument::Instrument,
+        },
+        rates::{enums::Compounding, interestrate::InterestRate},
+        time::{
+            daycounter::DayCounter,
+            enums::{Frequency, TimeUnit},
+            period::Period,
+        },
+        utils::errors::Result,
+    };
 
     pub fn make_test_instrument(side: Side) -> Result<Vec<Instrument>> {
         let start_date_0 = Date::new(2020, 1, 1);
@@ -166,9 +187,11 @@ mod tests {
 
         let instruments = make_test_instrument(Side::Pay)?;
         let cupon_interest = get_interest_payment_map(&instruments, eval_date)?;
-        assert!(cupon_interest.get(&Date::new(2020, 6, 1)).unwrap().clone() == - 1.2209618854308135);
-        assert!(cupon_interest.get(&Date::new(2020, 7, 1)).unwrap().clone() == - 1.1611252783397807);
-        assert!(cupon_interest.get(&Date::new(2025, 5, 1)).unwrap().clone() == - 0.06111185675472461);
+        assert!(cupon_interest.get(&Date::new(2020, 6, 1)).unwrap().clone() == -1.2209618854308135);
+        assert!(cupon_interest.get(&Date::new(2020, 7, 1)).unwrap().clone() == -1.1611252783397807);
+        assert!(
+            cupon_interest.get(&Date::new(2025, 5, 1)).unwrap().clone() == -0.06111185675472461
+        );
         Ok(())
     }
 

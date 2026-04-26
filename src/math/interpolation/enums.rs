@@ -4,7 +4,6 @@ use super::{linear::LinearInterpolator, loglinear::LogLinearInterpolator, traits
 
 use crate::utils::errors::Result;
 
-/// # Interpolator
 /// Enum that represents the type of interpolation.
 ///
 /// ## Example
@@ -14,7 +13,7 @@ use crate::utils::errors::Result;
 /// let x_ = vec![0.0, 1.0, 2.0];
 /// let y_ = vec![0.0, 1.0, 4.0];
 /// let interpolator = Interpolator::Linear;
-/// let y = interpolator.interpolate(x, &x_, &y_, true);
+/// let y = interpolator.interpolate(x, &x_, &y_, true).unwrap();
 /// assert_eq!(y, 1.0);
 /// ```
 #[derive(Serialize, Deserialize, Clone, Copy, Debug)]
@@ -28,8 +27,8 @@ impl Interpolator {
     pub fn interpolate(
         &self,
         x: f64,
-        x_: &Vec<f64>,
-        y_: &Vec<f64>,
+        x_: &[f64],
+        y_: &[f64],
         enable_extrapolation: bool,
     ) -> Result<f64> {
         match self {

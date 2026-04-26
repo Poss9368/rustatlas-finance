@@ -1,12 +1,8 @@
 use crate::{models::traits::Model, visitors::{fixingvisitor::fixingvisitor::FixingVisitor, npvvisitors::npvconstvisitor::NPVConstVisitor}};
 
 
-/// # ParValue
-/// ParValue is a cost function that calculates the NPV of a generic instrument.
-///
-/// ## Parameters
-/// * `eval` - The instrument to evaluate
-/// * `market_data` - The market data to use for evaluation
+/// Helper that bundles an instrument reference with its NPV and fixing visitors.
+/// Used internally by `ParValueConstVisitor` implementations as the cost-function context.
 pub struct ParValue<'a, T> {
    pub eval: &'a T,
    pub npv_visitor: Box<NPVConstVisitor<'a>>,
@@ -47,16 +43,11 @@ impl<'a, T> ParValue<'a, T> {
 }
 
 
-/// # ParValueConstVisitor
-/// ParValueConstVisitor is a visitor that calculates the par rate/spread of a generic instrument.
-/// 
-/// ## Parameters
-/// * `market_data` - The market data to use for evaluation
-/// * `target_cost` - The target cost to use for evaluation is optional
-/// 
-/// ## Notes
-/// * for swaps instruments, the target cost is the npv of the first leg and the par rate is calculated for the second leg
-///    
+/// Calculates the par rate or par spread of an instrument.
+///
+/// Finds the rate (or spread) that sets the NPV to zero (or to `target_cost` when provided).
+/// For swaps, `target_cost` should be the NPV of the fixed leg so the par rate is solved
+/// for the floating leg.
 pub struct ParValueConstVisitor<'a> {
     pub model: &'a dyn Model,
     pub target_cost: Option<f64>,

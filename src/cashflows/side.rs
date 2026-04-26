@@ -1,10 +1,20 @@
 use std::fmt::{Display, Formatter};
 
+use crate::utils::errors::{AtlasError, Result};
 use serde::{Deserialize, Deserializer, Serialize};
-use crate::utils::errors::{AtlasError,Result};
 
 /// # Side
-/// Enum that represents the side of a cashflow.
+/// Represents which side of a financial transaction a cashflow belongs to.
+///
+/// - `Pay` — the instrument **pays** this cashflow (outflow). `sign()` returns `-1.0`.
+/// - `Receive` — the instrument **receives** this cashflow (inflow). `sign()` returns `+1.0`.
+///
+/// ## Serialization
+/// Accepts the following string values on deserialization (case variants and legacy codes):
+/// `"Pay"`, `"pay"`, `"PAS"` → `Pay`
+/// `"Receive"`, `"receive"`, `"ACT"` → `Receive`
+///
+/// Serializes as `"Pay"` or `"Receive"`.
 #[derive(Serialize, Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub enum Side {
     Pay,
@@ -12,6 +22,9 @@ pub enum Side {
 }
 
 impl Side {
+    /// Returns the numeric sign of this side: `-1.0` for `Pay`, `+1.0` for `Receive`.
+    ///
+    /// Useful for computing signed amounts: `amount * side.sign()`.
     pub fn sign(&self) -> f64 {
         match self {
             Side::Pay => -1.0,
@@ -19,6 +32,7 @@ impl Side {
         }
     }
 
+    /// Returns the opposite side: `Pay` ↔ `Receive`.
     pub fn inverse(&self) -> Side {
         match self {
             Side::Pay => Side::Receive,
@@ -67,7 +81,6 @@ impl From<Side> for String {
     }
 }
 
-
 impl Display for Side {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -76,7 +89,6 @@ impl Display for Side {
         }
     }
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -97,7 +109,10 @@ mod tests {
     #[test]
     fn test_try_from_string() {
         assert_eq!(Side::try_from("Pay".to_string()).unwrap(), Side::Pay);
-        assert_eq!(Side::try_from("Receive".to_string()).unwrap(), Side::Receive);
+        assert_eq!(
+            Side::try_from("Receive".to_string()).unwrap(),
+            Side::Receive
+        );
         assert!(Side::try_from("Other".to_string()).is_err());
     }
 

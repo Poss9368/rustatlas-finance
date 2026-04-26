@@ -1,9 +1,18 @@
 use super::date::Date;
 use super::enums::*;
 
+/// IMM (International Monetary Market) date utilities.
+///
+/// IMM dates are the third Wednesday of March, June, September, and December
+/// (main cycle), or of any month (all cycles). They are used as standard
+/// expiry dates for futures and options contracts.
 pub struct IMM {}
 
 impl IMM {
+    /// Returns `true` if `date` is an IMM date.
+    ///
+    /// When `main_cycle` is `true`, only the quarterly months (Mar/Jun/Sep/Dec)
+    /// are considered; otherwise all months are accepted.
     pub fn is_imm_date(date: Date, main_cycle: bool) -> bool {
         if date.weekday() != Weekday::Wednesday {
             return false;
@@ -20,6 +29,9 @@ impl IMM {
         }
     }
 
+    /// Returns `true` if `imm_code` is a valid IMM code string (e.g. `"H5"`).
+    ///
+    /// When `main_cycle` is `true`, only quarterly month letters are accepted.
     pub fn is_imm_code(in_: String, main_cycle: bool) -> bool {
         if in_.len() != 2 {
             return false;
@@ -38,6 +50,10 @@ impl IMM {
         return loc != None;
     }
 
+    /// Returns the two-character IMM code for `imm_date` (e.g. `"H5"` for Mar 2025).
+    ///
+    /// # Panics
+    /// Panics if `imm_date` is not a valid IMM date.
     pub fn code(imm_date: Date) -> String {
         if !IMM::is_imm_date(imm_date, false) {
             panic!("{} is not an IMM date", imm_date);
@@ -60,6 +76,10 @@ impl IMM {
         }
     }
 
+    /// Returns the IMM date corresponding to `imm_code` on or after `reference_date`.
+    ///
+    /// # Panics
+    /// Panics if `reference_date` is empty or `imm_code` is invalid.
     pub fn date(imm_code: String, reference_date: Date) -> Date {
         if reference_date == Date::empty() {
             panic!("No reference date provided");
@@ -99,6 +119,12 @@ impl IMM {
         return result;
     }
 
+    /// Returns the next IMM date strictly after `reference_date`.
+    ///
+    /// When `main_cycle` is `true`, only quarterly IMM dates are returned.
+    ///
+    /// # Panics
+    /// Panics if `reference_date` is empty.
     pub fn next_date(reference_date: Date, main_cycle: bool) -> Date {
         if reference_date == Date::empty() {
             panic!("No reference date provided");
@@ -124,16 +150,19 @@ impl IMM {
         return result;
     }
 
+    /// Returns the next IMM date after the IMM date identified by `imm_code`.
     pub fn next_date_with_code(imm_code: String, main_cycle: bool, reference_date: Date) -> Date {
         let imm_date = IMM::date(imm_code, reference_date);
         return IMM::next_date(imm_date + 1, main_cycle);
     }
 
+    /// Returns the IMM code of the next IMM date after `d`.
     pub fn next_code(d: Date, main_cycle: bool) -> String {
         let next = IMM::next_date(d, main_cycle);
         return IMM::code(next);
     }
 
+    /// Returns the IMM code of the next IMM date after the date identified by `imm_code`.
     pub fn next_code_with_code(imm_code: String, main_cycle: bool, reference_date: Date) -> String {
         let imm_date = IMM::date(imm_code, reference_date);
         let next = IMM::next_date(imm_date, main_cycle);

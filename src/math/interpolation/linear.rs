@@ -13,8 +13,8 @@ pub struct LinearInterpolator {}
 impl Interpolate for LinearInterpolator {
     fn interpolate(
         x: f64,
-        x_: &Vec<f64>,
-        y_: &Vec<f64>,
+        x_: &[f64],
+        y_: &[f64],
         enable_extrapolation: bool,
     ) -> Result<f64> {
         let index =

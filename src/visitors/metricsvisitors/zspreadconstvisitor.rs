@@ -1,6 +1,8 @@
 use crate::{
-    cashflows::{cashflow::Cashflow, traits::Payable},
-    core::traits::Registrable,
+    cashflows::{
+        cashflow::Cashflow,
+        traits::{Payable, Registrable},
+    },
     math::solver::{brentopt::BrentOpt, traits::CostFunction},
     models::traits::Model,
     rates::interestrate::{InterestRate, RateDefinition},
@@ -8,13 +10,11 @@ use crate::{
     visitors::traits::{ConstVisit, HasCashflows},
 };
 
-/// # ZSpreadConstVisitor
-/// ZSpreadConstVisitor is a visitor that calculates the ZSpread of a generic instrument.
+/// Calculates the Z-spread of an instrument given a target NPV.
 ///
-/// ## Parameters
-/// * `market_data` - The market data to use for evaluation
-/// * `rate_definition` - The rate definition to use for the given spread
-/// * `target` - The target npv to match the spread calculation
+/// Finds the constant spread `z` such that discounting all cashflows at
+/// `implied_rate(df) + z` (under `rate_definition`) reproduces `target`.
+/// Uses a Brent optimiser internally.
 pub struct ZSpreadConstVisitor<'a> {
     model: &'a dyn Model,
     rate_definition: RateDefinition,
@@ -22,11 +22,7 @@ pub struct ZSpreadConstVisitor<'a> {
 }
 
 impl<'a> ZSpreadConstVisitor<'a> {
-    pub fn new(
-        model: &'a dyn Model,
-        rate_definition: RateDefinition,
-        target: f64,
-    ) -> Self {
+    pub fn new(model: &'a dyn Model, rate_definition: RateDefinition, target: f64) -> Self {
         ZSpreadConstVisitor {
             model,
             rate_definition,
@@ -57,8 +53,8 @@ where
         }
 
         let df_request = &cf.df_request()?.ok_or(AtlasError::NotFoundErr(format!(
-                "Discount factor request not found"
-            )))?;
+            "Discount factor request not found"
+        )))?;
         let df = self.model.gen_df_data(df_request)?;
         let implied_df_rate = self.rate_definition.implied_rate(1.0 / df, t)?;
 
@@ -140,9 +136,7 @@ mod tests {
             period::Period,
         },
         utils::errors::Result,
-        visitors::
-            traits::ConstVisit
-        ,
+        visitors::traits::ConstVisit,
     };
 
     use super::ZSpreadConstVisitor;

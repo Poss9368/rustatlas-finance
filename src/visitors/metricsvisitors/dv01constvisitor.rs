@@ -1,82 +1,69 @@
 use crate::{
-    cashflows::{
-        cashflow::Cashflow,
-        traits::{InterestAccrual, Payable},
-    },
-    core::traits::Registrable,
     models::traits::Model,
-    time::daycounter::DayCounter,
-    utils::errors::{AtlasError, Result},
-    visitors::traits::{ConstVisit, HasCashflows},
+    rates::{
+        enums::Compounding,
+        interestrate::RateDefinition,
+    },
+    time::{
+        daycounter::DayCounter,
+        enums::Frequency,
+    },
+    utils::errors::Result,
+    visitors::{
+        metricsvisitors::durationconstvisitor::{DurationConstVisitor, DurationType},
+        npvvisitors::npvconstvisitor::NPVConstVisitor,
+        traits::{ConstVisit, HasCashflows},
+    },
 };
 
-/// # DV01ConstVisitor
-/// DV01ConstVisitor is a visitor that calculates the DV01 of an instrument.
-/// It assumes that the cashflows of the instrument have already been indexed and fixed.
-/// It is analytical calculation using de derviative of the NPV with respect to the interest rat and df
-/// The calculos assume no lineality in rates and df
+/// Calculates the DV01 (dollar value of 1 basis point) using the market curve.
 ///
-/// ## Parameters
-/// * `market_data` - The market data to use for NPV calculation
-/// * `include_today_cashflows` - Flag to include cashflows with payment date equal to the reference date
+/// `DV01 = D_modified · |P| · 0.0001`
+///
+/// Both `D_modified` and `P` are computed from the model's discount factors.
+/// The rate convention for `dB/dr` is configurable via `with_rate_definition`
+/// (default: Continuous/Annual/Actual365).
 pub struct DV01ConstVisitor<'a> {
     model: &'a dyn Model,
+    rate_definition: RateDefinition,
 }
 
 impl<'a> DV01ConstVisitor<'a> {
     pub fn new(model: &'a dyn Model) -> Self {
-        DV01ConstVisitor { model }
+        DV01ConstVisitor {
+            model,
+            rate_definition: RateDefinition::new(
+                DayCounter::Actual365,
+                Compounding::Continuous,
+                Frequency::Annual,
+            ),
+        }
+    }
+
+    pub fn with_rate_definition(mut self, rate_definition: RateDefinition) -> Self {
+        self.rate_definition = rate_definition;
+        self
     }
 }
 
 impl<'a, T: HasCashflows> ConstVisit<T> for DV01ConstVisitor<'a> {
     type Output = Result<f64>;
+
     fn visit(&self, visitable: &T) -> Self::Output {
-        let npv = visitable.cashflows().try_fold(0.0, |acc, cf| {
-            if cf.payment_date() <= self.model.reference_date() {
-                return Ok(acc);
-            }
+        let d_mod = DurationConstVisitor::new(self.model)
+            .with_duration_type(DurationType::Modified)
+            .with_rate_definition(self.rate_definition)
+            .visit(visitable)?;
 
-            let year_fraction =
-                DayCounter::Actual365.year_fraction(self.model.reference_date(), cf.payment_date());
+        let price = NPVConstVisitor::new(self.model, false).visit(visitable)?;
 
-            let df_request = &cf.df_request()?.ok_or(AtlasError::NotFoundErr(format!(
-                "Discount factor request not found"
-            )))?;
-            let df = self.model.gen_df_data(df_request)?;
-            let flag = cf.side().sign();
-            let amount = cf.amount()?;
-
-            let mut dv01 = -year_fraction * amount * df * 0.0001 * flag;
-
-            match cf {
-                Cashflow::FloatingRateCoupon(frc) => {
-                    let day_counter = frc.rate_definition().day_counter();
-                    let delta_year_fraction =
-                        if self.model.reference_date() > frc.accrual_start_date()? {
-                            day_counter
-                                .year_fraction(self.model.reference_date(), frc.accrual_end_date()?)
-                        } else {
-                            day_counter
-                                .year_fraction(frc.accrual_start_date()?, frc.accrual_end_date()?)
-                        };
-                    dv01 += frc.notional() * delta_year_fraction * df * 0.0001 * flag;
-                }
-                _ => {}
-            }
-
-            Ok(acc + dv01)
-        });
-        return npv;
+        Ok(d_mod * price.abs() * 0.0001)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        collections::HashMap,
-        sync::{Arc, RwLock},
-    };
+    use std::sync::{Arc, RwLock};
 
     use crate::{
         cashflows::side::Side,
@@ -87,7 +74,7 @@ mod tests {
         rates::{
             enums::Compounding,
             interestrate::{InterestRate, RateDefinition},
-            interestrateindex::{iborindex::IborIndex, overnightindex::OvernightIndex},
+            interestrateindex::iborindex::IborIndex,
             traits::HasReferenceDate,
             yieldtermstructure::flatforwardtermstructure::FlatForwardTermStructure,
         },
@@ -97,115 +84,98 @@ mod tests {
             enums::{Frequency, TimeUnit},
             period::Period,
         },
+        utils::errors::Result,
+        visitors::traits::ConstVisit,
     };
 
     use super::*;
 
-    pub fn create_store() -> Result<MarketStore> {
+    fn create_store() -> Result<MarketStore> {
         let ref_date = Date::new(2021, 9, 1);
-        let local_currency = Currency::USD;
-        let mut market_store = MarketStore::new(ref_date, local_currency);
-
-        let forecast_curve_1 = Arc::new(FlatForwardTermStructure::new(
-            ref_date,
-            0.02,
-            RateDefinition::default(),
-        ));
-
-        let forecast_curve_2 = Arc::new(FlatForwardTermStructure::new(
-            ref_date,
-            0.03,
-            RateDefinition::default(),
-        ));
-
+        let mut market_store = MarketStore::new(ref_date, Currency::USD);
         let discount_curve = Arc::new(FlatForwardTermStructure::new(
             ref_date,
             0.05,
             RateDefinition::new(
-                DayCounter::Thirty360,
-                Compounding::Compounded,
+                DayCounter::Actual365,
+                Compounding::Continuous,
                 Frequency::Annual,
             ),
         ));
-
-        let mut ibor_fixings = HashMap::new();
-        ibor_fixings.insert(Date::new(2021, 9, 1), 0.02); // today
-        ibor_fixings.insert(Date::new(2021, 8, 31), 0.02); // yesterday
-
-        let ibor_index = IborIndex::new(forecast_curve_1.reference_date())
-            .with_fixings(ibor_fixings)
-            .with_term_structure(forecast_curve_1)
-            .with_frequency(Frequency::Annual)?;
-
-        let overnight_fixings =
-            make_fixings(ref_date - Period::new(1, TimeUnit::Years), ref_date, 0.06);
-        let overnigth_index = OvernightIndex::new(forecast_curve_2.reference_date())
-            .with_term_structure(forecast_curve_2)
-            .with_fixings(overnight_fixings);
-
-        market_store
-            .mut_index_store()
-            .add_index(0, Arc::new(RwLock::new(ibor_index)))?;
-
-        market_store
-            .mut_index_store()
-            .add_index(1, Arc::new(RwLock::new(overnigth_index)))?;
-
-        let discount_index =
+        let index =
             IborIndex::new(discount_curve.reference_date()).with_term_structure(discount_curve);
-
         market_store
             .mut_index_store()
-            .add_index(2, Arc::new(RwLock::new(discount_index)))?;
-        return Ok(market_store);
+            .add_index(0, Arc::new(RwLock::new(index)))?;
+        Ok(market_store)
     }
 
-    fn make_fixings(start: Date, end: Date, rate: f64) -> HashMap<Date, f64> {
-        let mut fixings = HashMap::new();
-        let mut seed = start;
-        let mut init = 100.0;
-        while seed <= end {
-            fixings.insert(seed, init);
-            seed = seed + Period::new(1, TimeUnit::Days);
-            init = init * (1.0 + rate * 1.0 / 360.0);
-        }
-        return fixings;
-    }
-
-    #[test]
-    fn test_dv01_fixed_bullet() -> Result<()> {
-        let market_store = create_store().unwrap();
+    fn build_instrument(market_store: &MarketStore, notional: f64) -> Result<impl HasCashflows> {
         let ref_date = market_store.reference_date();
-
-        let start_date = ref_date;
-        let end_date = start_date + Period::new(10, TimeUnit::Years);
-        let notional = 100_000.0;
         let rate = InterestRate::new(
             0.05,
-            Compounding::Compounded,
+            Compounding::Continuous,
             Frequency::Annual,
-            DayCounter::Thirty360,
+            DayCounter::Actual365,
         );
-
-        let instrument = MakeFixedRateInstrument::new()
-            .with_start_date(start_date)
-            .with_end_date(end_date)
+        MakeFixedRateInstrument::new()
+            .with_start_date(ref_date)
+            .with_end_date(ref_date + Period::new(10, TimeUnit::Years))
             .with_rate(rate)
-            .with_payment_frequency(Frequency::Semiannual)
+            .with_payment_frequency(Frequency::Annual)
             .with_side(Side::Receive)
             .with_currency(Currency::USD)
             .bullet()
-            .with_discount_curve_id(Some(2))
+            .with_discount_curve_id(Some(0))
             .with_notional(notional)
-            .build()?;
+            .build()
+    }
 
+    #[test]
+    fn test_dv01_positive() -> Result<()> {
+        let market_store = create_store()?;
+        let model = SimpleModel::new(&market_store);
+        let instrument = build_instrument(&market_store, 100_000.0)?;
+
+        let dv01 = DV01ConstVisitor::new(&model).visit(&instrument)?;
+        // DV01 of a receiver should be positive (price falls when rates rise)
+        assert!(dv01 > 0.0, "dv01 = {}", dv01);
+        Ok(())
+    }
+
+    #[test]
+    fn test_dv01_scales_with_notional() -> Result<()> {
+        let market_store = create_store()?;
         let model = SimpleModel::new(&market_store);
 
-        let dv01 = DV01ConstVisitor::new(&model);
-        let dv01 = dv01.visit(&instrument)?;
+        let dv01_100k = DV01ConstVisitor::new(&model)
+            .visit(&build_instrument(&market_store, 100_000.0)?)?;
+        let dv01_200k = DV01ConstVisitor::new(&model)
+            .visit(&build_instrument(&market_store, 200_000.0)?)?;
 
-        println!("DV01: {}", dv01);
+        assert!((dv01_200k - 2.0 * dv01_100k).abs() < 1e-6, "dv01 should scale linearly with notional");
+        Ok(())
+    }
 
-        todo!("Implement test");
+    #[test]
+    fn test_dv01_equals_duration_times_price() -> Result<()> {
+        use crate::visitors::metricsvisitors::durationconstvisitor::{
+            DurationConstVisitor, DurationType,
+        };
+        use crate::visitors::npvvisitors::npvconstvisitor::NPVConstVisitor;
+
+        let market_store = create_store()?;
+        let model = SimpleModel::new(&market_store);
+        let instrument = build_instrument(&market_store, 100_000.0)?;
+
+        let d_mod = DurationConstVisitor::new(&model)
+            .with_duration_type(DurationType::Modified)
+            .visit(&instrument)?;
+        let price = NPVConstVisitor::new(&model, false).visit(&instrument)?;
+        let expected = d_mod * price.abs() * 0.0001;
+
+        let dv01 = DV01ConstVisitor::new(&model).visit(&instrument)?;
+        assert!((dv01 - expected).abs() < 1e-10, "dv01={}, expected={}", dv01, expected);
+        Ok(())
     }
 }

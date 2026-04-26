@@ -507,7 +507,7 @@ fn build_coupons_from_notionals(
             currency,
             side,
         );
-        coupon.with_fixing_dates(fixing_date_pair[0], fixing_date_pair[1]);
+        coupon.set_fixing_dates(fixing_date_pair[0], fixing_date_pair[1]);
         if let Some(pay_currency) = pay_currency {
             coupon.set_payment_currency(pay_currency);
             coupon.set_exchange_fixing_date(payment_date);

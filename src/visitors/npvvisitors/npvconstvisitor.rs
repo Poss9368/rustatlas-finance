@@ -1,19 +1,17 @@
 use crate::{
-    cashflows::traits::Payable,
-    core::traits::Registrable,
+    cashflows::traits::{Payable, Registrable},
     models::traits::Model,
     utils::errors::{AtlasError, Result},
     visitors::traits::{ConstVisit, HasCashflows},
 };
 
-/// # NPVConstVisitor
-/// NPVConstVisitor is a visitor that calculates the NPV of an instrument.
-/// It assumes that the cashflows of the instrument have already been fixed.
+/// Calculates the total NPV of an instrument as a single `f64`.
 ///
-/// ## Parameters
-/// * `model` - The model to use for calculation
-/// * `include_today_cashflows` - Flag to include cashflows with payment date equal to the reference date
-/// * `in_local_currency` - Flag to calculate the NPV in the local currency of the market data or in the currency of the cashflows
+/// Handles multi-currency instruments automatically: if cashflows span more than one currency
+/// the result is converted to local currency via spot FX. Set `in_local_currency = true` to
+/// force local-currency output regardless.
+///
+/// Cashflows on the reference date are included only when `include_today_cashflows` is `true`.
 pub struct NPVConstVisitor<'a> {
     model: &'a dyn Model,
     include_today_cashflows: bool,
@@ -168,10 +166,7 @@ mod tests {
             enums::{Frequency, TimeUnit},
             period::Period,
         },
-        visitors::{
-            fixingvisitor::fixingvisitor::FixingVisitor,
-            traits::Visit,
-        },
+        visitors::{fixingvisitor::fixingvisitor::FixingVisitor, traits::Visit},
     };
 
     use super::*;
@@ -353,7 +348,7 @@ mod tests {
 
         let model = SimpleModel::new(&market_store);
 
-        let fixing_visitor =  FixingVisitor::new(&model);
+        let fixing_visitor = FixingVisitor::new(&model);
         fixing_visitor.visit(&mut instrument)?;
 
         let npv_visitor = NPVConstVisitor::new(&model, true);
@@ -473,7 +468,6 @@ mod tests {
         let fx_forward = FxForward::new(pay_cashflow, receive_cashflow)?
             .with_receive_discount_curve_id(0)
             .with_pay_discount_curve_id(1);
-
 
         let model = SimpleModel::new(&market_store);
 
